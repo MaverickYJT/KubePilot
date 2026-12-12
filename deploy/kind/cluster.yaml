@@ -1,0 +1,13 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: kubepilot
+nodes:
+  - role: control-plane
+    labels:
+      kubepilot.io/workload: system
+  - role: worker
+    labels:
+      kubepilot.io/workload: general
+  - role: worker
+    labels:
+      kubepilot.io/workload: batch
