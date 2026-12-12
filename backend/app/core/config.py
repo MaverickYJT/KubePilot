@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     redis_url: str | None = None
     kubeconfig: str | None = None
     k8s_context: str | None = None
+    dev_operator: str = "local-dev"
+    workload_namespace: str = "kubepilot"
     cors_origins: str = "http://localhost:5173"
     api_v1_prefix: str = "/api/v1"
     log_level: str = "INFO"

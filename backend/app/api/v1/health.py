@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
@@ -7,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db.session import engine
 from app.schemas.common import ApiResponse
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/health", tags=["health"])
 
 
@@ -22,11 +25,13 @@ async def ready(request: Request) -> ApiResponse[dict[str, object]] | JSONRespon
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
+        logger.warning("Database readiness check failed (%s)", type(exc).__name__)
         database_status = "error"
     try:
         await request.app.state.redis.ping()
-    except RedisError:
+    except RedisError as exc:
+        logger.warning("Redis readiness check failed (%s)", type(exc).__name__)
         redis_status = "error"
 
     dependencies = {

@@ -1,25 +1,27 @@
 # Kubepilot
 
-Kubepilot 是一个用于查看 Kubernetes 集群状态的前后端项目。当前实现包含 Vue 3 控制台、FastAPI 后端、PostgreSQL/Redis 本地 Compose 依赖，以及用于本地演练的 kind 集群配置。前端只通过同源 `/api/v1` 请求后端；集群访问由后端使用其运行环境中的 kubeconfig 或集群内身份完成，浏览器不读取或暴露 kubeconfig。
+Kubepilot 是一个用于查看 Kubernetes 集群状态并管理指定命名空间 Deployment 的前后端项目。当前实现包含 Vue 3 控制台、FastAPI 后端、PostgreSQL/Redis 本地 Compose 依赖，以及用于本地演练的 kind 集群配置。前端只通过同源 `/api/v1` 请求后端；集群访问由后端使用其运行环境中的 kubeconfig 或集群内身份完成，浏览器不读取或暴露 kubeconfig。
 
-> 当前尚未进行真实 Kubernetes 集群部署验证。自动化 API 测试使用模拟 Kubernetes API；kind 配置和脚本已经提供，但不能据此推断应用已部署到 kind。
+> 第一阶段曾在真实 `kind-kubepilot` 集群验证 Cluster、Node、Pod 查询。Phase 2.1 已在当前 kind v1.37.0 集群验证受限身份权限、Deployment CRUD 和操作审计；详情见 [Phase 2.1 交付报告](docs/phase-2.1-delivery-report.md)。自动化 Kubernetes 单元测试使用 Mock，真实集成测试单独执行。
 
 ## 已实现
 
 - 健康检查：`GET /api/v1/health/live` 与 `GET /api/v1/health/ready`（数据库、Redis 连通状态）。
 - Kubernetes 集群摘要：`GET /api/v1/kubernetes/cluster`，返回当前 context、服务端版本、节点数和 Ready 节点数。
-- 节点列表：`GET /api/v1/kubernetes/nodes`，包含状态、角色、kubelet 版本、capacity 与 allocatable 资源。
+- 节点列表：`GET /api/v1/kubernetes/nodes`，包含状态、角色、完整 Labels、kubelet 版本、capacity 与 allocatable 资源。
 - Pod 列表：`GET /api/v1/kubernetes/pods`，支持 namespace、node_name、phase、limit 和 continue_token 筛选/分页，并返回 Pod 与容器状态信息。
-- Vue 控制台中的总览、节点和 Pod 页面，数据经后端 API 获取。
-- PostgreSQL、Redis 的本地 Docker Compose 配置；kind 三节点（控制面 + 两个 worker）创建/删除脚本。
+- Deployment API：列表/详情读取，以及在配置的 `WORKLOAD_NAMESPACE`（默认 `kubepilot`）内创建、更新、删除；所有写操作会记录数据库审计。
+- 审计 API：`GET /api/v1/audits` 分页/过滤查询，`GET /api/v1/audits/{audit_id}` 查询详情。
+- Vue 控制台包含总览、节点、Pod、Deployment 和操作审计页面，数据经后端 API 获取。
+- PostgreSQL、Redis 的本地 Docker Compose 配置；kind 三节点（控制面 + 两个 worker）创建/删除脚本；用于 Linux 主机 FastAPI 进程的 Kubernetes ServiceAccount、RBAC YAML 和 kubeconfig 配置脚本。
 
 ## 限制与非目标
 
 - kind 节点是容器，不是真实物理节点；kind 不提供真实 GPU 硬件或 GPU 验证。
 - 当前没有 Kubernetes 应用部署清单/Helm chart，也没有把 Kubepilot 后端或前端部署进 kind 的脚本。kind 脚本只管理集群本身。
-- 目前 API 以集群只读查询为主；没有工作负载创建/修改/删除、认证与多租户、集群配置管理等功能。
-- PostgreSQL/Redis 已接入连接与健康检查，当前初始 Alembic 迁移为空基线，没有业务数据表。
-- 尚无真实集群端到端部署验证；测试覆盖的是 API 行为及 mock 数据，不代表真实 Kubernetes 连接已验证。
+- Deployment 写权限限制在 `WORKLOAD_NAMESPACE`（默认 `kubepilot`）；Deployment/Pod/ReplicaSet/Event 查询按 RBAC 可跨 namespace 只读。由于现有需求包含跨 namespace 查询，ClusterRoleBinding 授予所列资源的集群范围 `get/list/watch`；这不是仅限某个 namespace 的读取权限。写入权限单独由 `kubepilot` namespace 的 Role 限定。当前没有用户认证/多租户，也没有集群配置管理功能；`DEV_OPERATOR` 只是审计标识，默认 `local-dev`，不是身份认证。
+- PostgreSQL/Redis 已接入连接与健康检查；Alembic `0001_initial` 是空基线，`0002_operation_audits` 和 `0003_audit_error_metadata` 创建审计表及错误状态元数据。
+- Phase 2.1 kind 集成验证只覆盖本次创建的 `kubepilot` 命名空间 Deployment；未验证将 Kubepilot 应用部署到 Kubernetes，也未验证真实 GPU。自动化 Kubernetes 单元测试使用 Mock。
 
 ## 本地快速开始
 
@@ -35,7 +37,7 @@ cp .env.example .env
 docker compose --env-file .env -f deploy/docker-compose.yml up -d
 ```
 
-在仓库根目录创建 Python 环境并安装后端及测试依赖：
+若后端需要访问 Kubernetes，Linux 主机开发可按“凭据与最小权限”一节先创建受限 kubeconfig；不要把凭据粘贴进 `.env` 或提交到仓库。然后在仓库根目录创建 Python 环境并安装后端及测试依赖：
 
 ```bash
 python3.11 -m venv .venv
@@ -62,6 +64,14 @@ docker compose --env-file .env -f deploy/docker-compose.yml down
 ```
 
 此命令保留 PostgreSQL 和 Redis 数据卷；要一并删除本地数据，可在确认不再需要数据后运行 `docker compose --env-file .env -f deploy/docker-compose.yml down -v`。
+
+## 凭据与最小权限（Linux 主机 FastAPI）
+
+kind v1.37 演练可从仓库根目录运行 `bash scripts/configure-kubepilot-credentials.sh`。脚本默认用 `kind-kubepilot` 管理 context 应用 `deploy/rbac/kubepilot-api.yaml`，通过 TokenRequest 为独立的 `kubepilot-system/kubepilot-api` ServiceAccount 生成默认 8 小时短期令牌，并写入 `$HOME/.kube/kubepilot-api.conf`。输出目录权限为 `700`、kubeconfig 文件为 `600`；该文件不应提交或放入仓库。
+
+RBAC 中 ClusterRole/ClusterRoleBinding 为 Nodes、Pods、Events、Deployments、ReplicaSets 授予集群范围只读权限（`get/list/watch`），以支持跨 namespace 查询；Deployment 的 `create/patch/update/delete` 则只通过 `kubepilot` namespace 的 Role/RoleBinding 授予。可用脚本生成的 kubeconfig 配置 FastAPI 环境变量：`KUBECONFIG=$HOME/.kube/kubepilot-api.conf`、`K8S_CONTEXT=kubepilot-api`、`WORKLOAD_NAMESPACE=kubepilot`、`DEV_OPERATOR=local-dev`。`.env.example` 不包含 kubeconfig/令牌等凭据；将本机敏感配置保存在受保护的用户目录，而不是项目文件。
+
+重新运行凭据脚本会生成新 TokenRequest token 及 kubeconfig；默认 token 最长有效期为 8 小时。TokenRequest 令牌不能独立即时撤销：可等待过期；删除 ServiceAccount 可使该身份令牌失效，删除所有相关 RBAC 绑定可移除其权限；单纯重新生成 kubeconfig 不应被当作撤销旧令牌。脚本内 `kubectl auth can-i` 检查用于验证声明的允许/拒绝权限。脚本会执行这些检查，但本仓库文档不宣称它们或真实集群 RBAC 已经运行通过。
 
 ## 自动测试
 

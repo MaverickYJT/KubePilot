@@ -24,7 +24,9 @@ onMounted(() => store.loadOverview())
       <nav class="main-nav">
         <RouterLink to="/" class="nav-link"><span class="nav-icon">◫</span><span>集群总览</span><span v-if="$route.name === 'overview'" class="nav-current" /></RouterLink>
         <RouterLink to="/nodes" class="nav-link"><span class="nav-icon">▦</span><span>节点</span><span class="nav-count">{{ store.nodes.length || '—' }}</span></RouterLink>
-        <RouterLink to="/pods" class="nav-link"><span class="nav-icon">⠿</span><span>工作负载</span></RouterLink>
+        <RouterLink to="/pods" class="nav-link"><span class="nav-icon">⠿</span><span>Pods</span></RouterLink>
+        <RouterLink to="/deployments" class="nav-link"><span class="nav-icon">▤</span><span>部署管理</span></RouterLink>
+        <RouterLink to="/audits" class="nav-link"><span class="nav-icon">↳</span><span>操作审计</span></RouterLink>
       </nav>
       <div class="sidebar-bottom">
         <div class="sidebar-health"><div class="health-heading"><span>平台服务</span><span class="live-dot" /></div><div class="health-row"><span>数据库</span><StatusPill :value="dependencyStatus('database')" /></div><div class="health-row"><span>Redis</span><StatusPill :value="dependencyStatus('redis')" /></div></div>

@@ -75,3 +75,91 @@ export interface DashboardData {
   pods: PodRecord[]
   errors: Partial<Record<'readiness' | 'cluster' | 'nodes' | 'pods', string>>
 }
+
+export interface DeploymentMetadata {
+  name: string
+  namespace: string
+  uid?: string
+  labels?: Record<string, string>
+  creation_timestamp?: string | null
+  [key: string]: unknown
+}
+
+export interface DeploymentContainer {
+  name: string
+  image?: string | null
+  ports?: number[]
+  resources?: { requests?: Record<string, string>; limits?: Record<string, string>; [key: string]: unknown }
+}
+
+export interface DeploymentPodTemplate {
+  labels?: Record<string, string>
+  containers?: DeploymentContainer[]
+}
+
+export interface DeploymentRecord {
+  metadata?: DeploymentMetadata
+  name?: string
+  namespace?: string
+  labels?: Record<string, string>
+  created_at?: string | null
+  updated_replicas?: number
+  spec?: { replicas?: number; selector?: Record<string, unknown>; pod_template?: DeploymentPodTemplate; [key: string]: unknown }
+  status?: { replicas?: number; ready_replicas?: number; available_replicas?: number; conditions?: Array<Record<string, unknown>>; [key: string]: unknown }
+  uid?: string
+  replicas?: number
+  ready_replicas?: number
+  available_replicas?: number
+  selector?: Record<string, unknown>
+  pod_template?: DeploymentPodTemplate
+  container_info?: DeploymentContainer[]
+  containers?: DeploymentContainer[]
+  resources?: { requests?: Record<string, string>; limits?: Record<string, string>; [key: string]: unknown }
+  conditions?: Array<Record<string, unknown>>
+  image?: string | null
+  container_name?: string | null
+  container_port?: number | null
+  [key: string]: unknown
+}
+
+export interface DeploymentCreatePayload {
+  namespace: string
+  name: string
+  replicas: number
+  container_name: string
+  image: string
+  container_port?: number
+  labels?: Record<string, string>
+  requests?: Record<string, string>
+  limits?: Record<string, string>
+}
+
+export interface DeploymentUpdatePayload {
+  replicas?: number
+  image?: string
+  requests?: Record<string, string>
+  limits?: Record<string, string>
+}
+
+export interface AuditRecord {
+  id: number | string
+  operation: string
+  resource_type: string
+  resource_name: string
+  namespace: string
+  operator?: string | null
+  status: string
+  request_payload?: Record<string, unknown> | null
+  error_type?: string | null
+  error_message?: string | null
+  finished_at?: string | null
+  created_at?: string | null
+  [key: string]: unknown
+}
+
+export interface AuditPage {
+  items: AuditRecord[]
+  total: number
+  page: number
+  page_size: number
+}

@@ -9,7 +9,7 @@ from kubernetes.client.exceptions import ApiException
 
 from app.db.session import engine
 from app.main import app
-from app.integrations.kubernetes.client import get_kubernetes_api
+from app.integrations.kubernetes.client import get_kubernetes_api, kubernetes_client_provider
 
 
 class FakeRedis:
@@ -107,7 +107,7 @@ def test_cluster_api(client, monkeypatch):
 def test_nodes_api(client):
     api = Mock()
     node = SimpleNamespace(
-        metadata=SimpleNamespace(name="worker-1", labels={"node-role.kubernetes.io/worker": ""}),
+        metadata=SimpleNamespace(name="worker-1", labels={"node-role.kubernetes.io/worker": "", "kubepilot.io/workload": "general"}),
         status=SimpleNamespace(
             conditions=[SimpleNamespace(type="Ready", status="True")],
             node_info=SimpleNamespace(kubelet_version="v1.30.0"),
@@ -121,11 +121,27 @@ def test_nodes_api(client):
     response = client.get("/api/v1/kubernetes/nodes")
     assert response.status_code == 200
     assert response.json()["data"][0]["roles"] == ["worker"]
+    assert response.json()["data"][0]["labels"] == {"node-role.kubernetes.io/worker": "", "kubepilot.io/workload": "general"}
     assert response.json()["data"][0]["status"] == "Ready"
     assert response.json()["data"][0]["cpu_capacity"] == "4"
     assert response.json()["data"][0]["cpu_allocatable"] == "3900m"
     assert response.json()["data"][0]["memory_capacity"] == "8Gi"
     assert response.json()["data"][0]["pod_allocatable"] == "100"
+
+
+def test_node_labels_empty_is_supported(client):
+    api = Mock()
+    node = SimpleNamespace(
+        metadata=SimpleNamespace(name="worker-2", labels=None),
+        status=SimpleNamespace(conditions=[], node_info=None, capacity=None, allocatable=None),
+    )
+    api.list_node.return_value.items = [node]
+    app.dependency_overrides[get_kubernetes_api] = lambda: api
+
+    response = client.get("/api/v1/kubernetes/nodes")
+
+    assert response.status_code == 200
+    assert response.json()["data"][0]["labels"] == {}
 
 
 def test_pods_filters_and_pagination(client):
@@ -266,11 +282,11 @@ def test_kubernetes_client_initialization_failure_returns_503(client, monkeypatc
         "app.integrations.kubernetes.client.config.load_kube_config",
         Mock(side_effect=config.ConfigException("password=secret")),
     )
-    get_kubernetes_api.cache_clear()
+    kubernetes_client_provider.clear()
     try:
         response = client.get("/api/v1/kubernetes/nodes")
     finally:
-        get_kubernetes_api.cache_clear()
+        kubernetes_client_provider.clear()
 
     assert response.status_code == 503
     assert response.json() == {

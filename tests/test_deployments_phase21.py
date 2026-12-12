@@ -1,0 +1,152 @@
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app.core.config import Settings
+from app.db.models import OperationAudit
+from app.db.session import Base, get_db
+from app.integrations.kubernetes.client import KubernetesRequestError, get_kubernetes_apps_api
+from app.main import app
+from app.schemas.deployment import DeploymentCreate
+from app.services.audit import finish_audit, start_audit
+
+
+@pytest.fixture
+def db_session():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        yield session
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def client(db_session, monkeypatch):
+    class FakeRedis:
+        async def aclose(self):
+            pass
+
+    async def create_redis():
+        return FakeRedis()
+
+    monkeypatch.setattr("app.main.create_redis", create_redis)
+    monkeypatch.setattr("app.api.v1.deployments.get_settings", lambda: Settings(workload_namespace="kubepilot", dev_operator="local-dev"))
+    app.dependency_overrides[get_db] = lambda: db_session
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
+
+
+def _deployment(name="api", namespace="kubepilot"):
+    container = SimpleNamespace(name="api", image="example:v1", ports=[], resources=SimpleNamespace(requests={}, limits={}))
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, namespace=namespace, uid="uid", creation_timestamp=datetime(2026, 1, 1), labels={"app": name}),
+        spec=SimpleNamespace(replicas=2, selector=SimpleNamespace(match_labels={"app": name}), template=SimpleNamespace(metadata=SimpleNamespace(labels={"app": name}), spec=SimpleNamespace(containers=[container]))),
+        status=SimpleNamespace(replicas=2, ready_replicas=1, available_replicas=1, updated_replicas=2, conditions=[]),
+    )
+
+
+def test_quantity_validation_accepts_units_and_rejects_negative_or_invalid():
+    DeploymentCreate(
+        name="api", namespace="kubepilot", container_name="api", image="example:v1",
+        requests={"cpu": "500m", "memory": "128Mi"}, limits={"cpu": "1", "memory": "256Mi"},
+    )
+    for key, value in (("cpu", "-1"), ("memory", "12widgets"), ("cpu", "1Gi")):
+        with pytest.raises(ValueError):
+            DeploymentCreate(name="api", namespace="kubepilot", container_name="api", image="example:v1", requests={key: value})
+    with pytest.raises(ValueError):
+        DeploymentCreate(name="api", namespace="kubepilot", container_name="api", image="example:v1", replicas=101)
+
+
+def test_create_uses_expected_payload_and_audits_namespace(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.return_value = _deployment()
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+
+    response = client.post("/api/v1/deployments", json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1", "requests": {"cpu": "250m"}})
+
+    assert response.status_code == 201
+    assert response.json()["data"]["metadata"]["namespace"] == "kubepilot"
+    assert api.create_namespaced_deployment.call_args.kwargs["namespace"] == "kubepilot"
+    assert db_session.query(OperationAudit).one().status == "SUCCESS"
+
+
+def test_create_namespace_mismatch_does_not_create_audit(client, db_session):
+    response = client.post("/api/v1/deployments", json={"name": "api", "namespace": "attacker", "container_name": "api", "image": "example:v1"})
+    assert response.status_code == 403
+    assert db_session.query(OperationAudit).count() == 0
+
+
+def test_list_and_detail_convert_sdk_objects_to_dtos(client):
+    api = Mock()
+    api.list_namespaced_deployment.return_value.items = [_deployment()]
+    api.read_namespaced_deployment.return_value = _deployment()
+    app.dependency_overrides[get_kubernetes_apps_api] = lambda: api
+
+    listed = client.get("/api/v1/deployments?namespace=kubepilot&name=api&label_selector=app%3Dapi")
+    detail = client.get("/api/v1/deployments/kubepilot/api")
+
+    assert listed.status_code == detail.status_code == 200
+    summary = listed.json()["data"]["items"][0]
+    assert {"uid", "updated_replicas", "created_at", "selector", "conditions"}.issubset(summary)
+    assert set(detail.json()["data"]) == {"metadata", "spec", "status", "replicas", "selector", "pod_template", "container_info", "resources", "conditions"}
+    api.list_namespaced_deployment.assert_called_once_with(namespace="kubepilot", field_selector="metadata.name=api", label_selector="app=api")
+    api.read_namespaced_deployment.assert_called_once_with(name="api", namespace="kubepilot")
+
+
+def test_patch_delete_use_exact_path_and_write_namespace_lock(client, db_session, monkeypatch):
+    api = Mock()
+    api.read_namespaced_deployment.return_value = _deployment()
+    api.patch_namespaced_deployment.return_value = _deployment()
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+
+    denied = client.patch("/api/v1/deployments/other/api", json={"image": "example:v2"})
+    assert denied.status_code == 403
+    assert db_session.query(OperationAudit).count() == 0
+
+    response = client.patch("/api/v1/deployments/kubepilot/api", json={"image": "example:v2"})
+    assert response.status_code == 200
+    api.delete_namespaced_deployment.return_value = None
+    response = client.delete("/api/v1/deployments/kubepilot/api")
+    assert response.status_code == 200
+    assert api.delete_namespaced_deployment.call_args.kwargs == {"name": "api", "namespace": "kubepilot"}
+
+
+def test_kubernetes_error_mapping_and_audit_sanitization(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.side_effect = KubernetesRequestError(409)
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+
+    response = client.post("/api/v1/deployments", json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "private-image"})
+
+    assert response.status_code == 409
+    assert "private-image" not in response.text
+    audit = db_session.query(OperationAudit).one()
+    assert audit.status == "FAILED"
+    assert audit.error_type == "Conflict"
+    assert audit.error_message == "Kubernetes operation failed"
+
+
+def test_success_audit_commit_failure_is_logged_and_swallowed(db_session, caplog):
+    audit = OperationAudit(action="CREATE", resource_type="deployment", resource_name="api", namespace="kubepilot", operator="local-dev", status="PENDING", request_data={})
+    db_session.add(audit)
+    db_session.commit()
+    db_session.commit = Mock(side_effect=SQLAlchemyError("private database details"))
+    finish_audit(db_session, audit, status="SUCCESS")
+    assert "Unable to persist deployment audit status" in caplog.text
+    assert "private database details" not in caplog.text
+
+
+def test_pending_audit_committed_before_call(db_session):
+    record = start_audit(db_session, action="CREATE", resource_name="api", namespace="kubepilot", operator="local-dev", request_data={})
+    assert record.status == "PENDING"
+    finish_audit(db_session, record, status="SUCCESS")
+    assert record.finished_at is not None

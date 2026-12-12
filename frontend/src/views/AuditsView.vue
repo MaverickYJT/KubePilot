@@ -1,0 +1,47 @@
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { Refresh, ArrowLeft, ArrowRight, View } from '@element-plus/icons-vue'
+import { fetchAudits } from '../api/operations'
+import { errorMessage } from '../api/http'
+import type { AuditRecord } from '../types/api'
+import StatusPill from '../components/StatusPill.vue'
+
+const pageSize = 20
+const rows = ref<AuditRecord[]>([])
+const total = ref(0)
+const loading = ref(false)
+const error = ref('')
+const page = ref(1)
+const filters = reactive({ namespace: '', resource_name: '', resource_type: '', operation: '', status: '', start_time: '', end_time: '' })
+const detailVisible = ref(false)
+const selected = ref<AuditRecord | null>(null)
+const load = async (reset = false) => {
+  if (reset) page.value = 1
+  loading.value = true
+  error.value = ''
+  try {
+    const result = await fetchAudits({ page: page.value, page_size: pageSize, namespace: filters.namespace || undefined, resource_name: filters.resource_name || undefined, resource_type: filters.resource_type || undefined, operation: filters.operation || undefined, status: filters.status || undefined, start_time: filters.start_time ? new Date(filters.start_time).toISOString() : undefined, end_time: filters.end_time ? new Date(filters.end_time).toISOString() : undefined })
+    rows.value = result.items
+    total.value = result.total
+    page.value = result.page
+  } catch (reason) { error.value = errorMessage(reason); rows.value = []; total.value = 0 } finally { loading.value = false }
+}
+const formatTime = (value?: string | null) => value ? new Date(value).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
+const statusLabel = (value: string) => ({ SUCCESS: '成功', FAILED: '失败', PENDING: '处理中' }[value.toUpperCase()] || value)
+const actionLabel = (value: string) => ({ CREATE: '创建', UPDATE: '更新', DELETE: '删除' }[value.toUpperCase()] || value)
+const openDetail = (row: AuditRecord) => { selected.value = row; detailVisible.value = true }
+const canNext = () => page.value * pageSize < total.value
+const changePage = (next: number) => { page.value = next; load() }
+onMounted(() => load())
+</script>
+
+<template>
+  <div class="page-heading"><div><div class="eyebrow">GOVERNANCE / ACTIVITY LOG</div><h1>操作审计 <span class="heading-period">Audit log</span></h1><p class="page-subtitle">追踪 Deployment 变更记录、操作者与请求状态。</p></div><el-button class="refresh-button" :loading="loading" @click="load()"><el-icon><Refresh /></el-icon>刷新记录</el-button></div>
+  <section class="panel table-panel"><div class="filter-bar audit-filters"><div class="filter-title"><div class="eyebrow">OPERATIONS / HISTORY</div><h2>审计记录</h2></div><div class="filters"><el-input v-model="filters.namespace" clearable placeholder="命名空间" class="filter-select" @keyup.enter="load(true)"/><el-input v-model="filters.resource_name" clearable placeholder="资源名称" class="filter-select" @keyup.enter="load(true)"/><el-input v-model="filters.resource_type" clearable placeholder="资源类型" class="filter-select" @keyup.enter="load(true)"/><el-select v-model="filters.operation" clearable placeholder="全部操作" class="filter-select"><el-option label="创建" value="CREATE"/><el-option label="更新" value="UPDATE"/><el-option label="删除" value="DELETE"/></el-select><el-select v-model="filters.status" clearable placeholder="全部状态" class="filter-select"><el-option label="成功" value="SUCCESS"/><el-option label="失败" value="FAILED"/><el-option label="处理中" value="PENDING"/></el-select><el-date-picker v-model="filters.start_time" type="datetime" value-format="YYYY-MM-DDTHH:mm:ss" placeholder="起始时间" class="audit-date"/><el-date-picker v-model="filters.end_time" type="datetime" value-format="YYYY-MM-DDTHH:mm:ss" placeholder="结束时间" class="audit-date"/><el-button class="refresh-button" :loading="loading" @click="load(true)">筛选</el-button></div></div><el-alert v-if="error" :title="`审计数据不可用：${error}`" type="error" :closable="false" show-icon class="table-alert"/><el-table v-loading="loading" :data="rows" row-key="id" empty-text="暂无审计记录" class="data-table"><el-table-column label="时间" min-width="175"><template #default="{ row }"><span class="audit-time">{{ formatTime(row.finished_at || row.created_at) }}</span></template></el-table-column><el-table-column label="操作" width="105"><template #default="{ row }"><span class="audit-action" :class="`action-${row.operation.toLowerCase()}`">{{ actionLabel(row.operation) }}</span><span class="audit-resource-type">{{ row.resource_type }}</span></template></el-table-column><el-table-column label="资源" min-width="190"><template #default="{ row }"><div class="audit-resource"><b>{{ row.resource_name }}</b><small>{{ row.namespace }}</small></div></template></el-table-column><el-table-column prop="operator" label="操作者" min-width="145"><template #default="{ row }"><span class="muted-cell">{{ row.operator || '—' }}</span></template></el-table-column><el-table-column label="结果" width="125"><template #default="{ row }"><StatusPill :value="row.status.toLowerCase()" :label="statusLabel(row.status)"/></template></el-table-column><el-table-column label="详情" width="95" align="right"><template #default="{ row }"><el-button text class="audit-detail-button" @click="openDetail(row)"><el-icon><View/></el-icon>查看</el-button></template></el-table-column></el-table><div class="table-footer"><span>按时间倒序 · {{ pageSize }} 条 / 页 · 共 {{ total }} 条</span><div class="pagination"><el-button text :disabled="page <= 1 || loading" @click="changePage(page - 1)"><el-icon><ArrowLeft/></el-icon>上一页</el-button><span>第 {{ page }} 页</span><el-button text :disabled="!canNext() || loading" @click="changePage(page + 1)">下一页<el-icon><ArrowRight/></el-icon></el-button></div></div></section>
+  <el-dialog v-model="detailVisible" title="审计事件" width="580px"><template v-if="selected"><div class="audit-detail-heading"><span class="audit-detail-icon">↳</span><div><b>{{ actionLabel(selected.operation) }} {{ selected.resource_type }}</b><small>{{ formatTime(selected.finished_at || selected.created_at) }}</small></div><StatusPill :value="selected.status.toLowerCase()" :label="statusLabel(selected.status)"/></div><div class="audit-detail-grid"><div><span>资源名称</span><b>{{ selected.resource_name }}</b></div><div><span>命名空间</span><b>{{ selected.namespace }}</b></div><div><span>操作者</span><b>{{ selected.operator || '—' }}</b></div><div><span>审计 ID</span><b>#{{ selected.id }}</b></div></div><div v-if="selected.error_message || selected.error_type" class="audit-error"><b>失败原因{{ selected.error_type ? ` · ${selected.error_type}` : '' }}</b><span>{{ selected.error_message || '—' }}</span></div><div class="request-data"><div class="eyebrow">REQUEST DATA</div><pre>{{ JSON.stringify(selected.request_payload || {}, null, 2) }}</pre></div></template><template #footer><el-button @click="detailVisible = false">关闭</el-button></template></el-dialog>
+</template>
+
+
+<style scoped>
+.audit-filters{align-items:flex-start;gap:14px}.audit-filters .filters{justify-content:flex-end;flex-wrap:wrap;max-width:900px}.audit-filters .filter-select{width:135px}.audit-date{width:190px}.audit-date :deep(.el-input__wrapper){min-height:31px;box-shadow:0 0 0 1px #e7ece7 inset;border-radius:5px;font-size:10px}.audit-time{font:9px var(--mono);color:#78867d}.audit-action{display:inline-flex;align-items:center;font-size:9px;font-weight:600}.action-create{color:#32805c}.action-update{color:#a77832}.action-delete{color:#b45b50}.audit-resource-type{font:8px var(--mono);color:#a0aaa3;margin-left:6px}.audit-resource b{display:block;font-size:10px;font-weight:600}.audit-resource small{display:block;margin-top:4px;color:#8f9b93;font-size:9px}.audit-detail-button{font-size:9px;color:#50715e}.audit-detail-button .el-icon{margin-right:3px}.pagination{display:flex;align-items:center;gap:8px;color:#87938b;font:9px var(--mono)}.pagination .el-button{font-size:9px;color:#50715e;padding:3px}.pagination .el-button.is-disabled{color:#c3cbc5}.audit-detail-heading{display:flex;align-items:center;gap:10px;padding-bottom:15px;border-bottom:1px solid #edf0ed}.audit-detail-icon{width:34px;height:34px;border-radius:8px;background:#edf5ef;color:#468060;display:grid;place-items:center;font-size:18px}.audit-detail-heading>div{display:grid;gap:5px;flex:1}.audit-detail-heading b{font-size:11px}.audit-detail-heading small{font-size:9px;color:#9aa49d}.audit-detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px 20px;padding:17px 0}.audit-detail-grid>div{display:grid;gap:5px}.audit-detail-grid span,.audit-error b{font-size:9px;color:#9aa49d}.audit-detail-grid b{font-size:10px;color:#526158}.audit-error{display:grid;gap:6px;padding:11px;background:#fff3f0;border:1px solid #f5e1dc;border-radius:6px;color:#a95549;font-size:9px;margin-bottom:15px}.audit-error b{color:#a95549}.request-data{border-top:1px solid #edf0ed;padding-top:14px}.request-data pre{max-height:210px;overflow:auto;background:#f7f9f7;border:1px solid #edf0ed;border-radius:6px;padding:12px;color:#64736a;font:9px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;margin:9px 0 0}@media(max-width:1100px){.audit-filters{flex-direction:column}.audit-filters .filters{justify-content:flex-start;max-width:none}.audit-date{flex:1;min-width:145px}}@media(max-width:660px){.audit-filters .filters{width:100%}.audit-filters .filter-select{flex:1;min-width:115px}.audit-date{flex:1}.pagination{gap:3px}.pagination .el-button{padding:2px}}
+</style>

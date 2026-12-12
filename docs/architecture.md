@@ -19,7 +19,13 @@ FastAPI 后端（默认 :8000） ───── Kubernetes API（由后端凭�
 
 ## Kubernetes 凭据与访问
 
-后端根据配置选择访问方式：如果设置了 `KUBECONFIG` 或 `K8S_CONTEXT`，加载 kubeconfig；否则先尝试 in-cluster 配置，失败后回退到默认 kubeconfig。开发环境可在仓库根目录 `.env` 中设置 `KUBECONFIG` 文件路径和可选的 `K8S_CONTEXT`。部署环境应把访问凭据只交给后端进程，并遵循最小权限原则。当前实现调用 CoreV1 API 查询节点和 Pod，并查询服务端版本；不提供 kubeconfig 下载或前端凭据访问。
+后端根据配置选择访问方式：如果设置了 `KUBECONFIG` 或 `K8S_CONTEXT`，加载 kubeconfig；否则先尝试 in-cluster 配置，失败后回退到默认 kubeconfig。相关环境配置为 `KUBECONFIG`（文件路径）、`K8S_CONTEXT`（context 名）、`WORKLOAD_NAMESPACE`（Deployment 写入命名空间，默认 `kubepilot`）和 `DEV_OPERATOR`（审计操作者标签，默认 `local-dev`）。`DEV_OPERATOR` 是开发标签而非认证身份；当前 API 没有用户认证或多租户边界。`.env.example` 不存放 token、证书等 Kubernetes 凭据。
+
+针对 Linux 主机运行 FastAPI 且使用 kind v1.37 的本地路径，`scripts/configure-kubepilot-credentials.sh` 应用 `deploy/rbac/kubepilot-api.yaml`，创建独立 `kubepilot-system/kubepilot-api` ServiceAccount，并使用 TokenRequest 生成默认时长 8h 的短期令牌，输出专用 kubeconfig（默认 `$HOME/.kube/kubepilot-api.conf`，可用 `KUBEPILOT_KUBECONFIG` 改路径；管理 context 可用 `KUBEPILOT_ADMIN_CONTEXT` 指定，默认 `kind-kubepilot`）。脚本设置 kubeconfig 文件 `600`、父目录 `700`。文件应留在用户私有目录，不提交到版本库。脚本末尾的 `kubectl auth can-i` 断言检查 Deployment 写权限只在 `kubepilot`、其他 namespace 写拒绝，以及需要的跨 namespace 只读权限。当前 kind v1.37.0 集群的实际验证结果已记录于 [Phase 2.1 交付报告](phase-2.1-delivery-report.md)。
+
+RBAC 边界是有意不同的两层：ClusterRole 经 ClusterRoleBinding 授予 Nodes、Pods、Events、Deployments、ReplicaSets 的集群范围 `get/list/watch`，因此跨 namespace 查询可读这些列明资源；这一只读权限并非仅限 `kubepilot`。Deployment `create/patch/update/delete` 仅由 `kubepilot` namespace 中的 Role 经 RoleBinding 授予。API 自身也要求 Deployment 写入路径匹配配置的 `WORKLOAD_NAMESPACE`，不能据此扩大 Kubernetes RBAC 范围。仓库提供的 RBAC YAML 固定只在 `kubepilot` namespace 授予 Deployment 写权限；使用该策略时 `WORKLOAD_NAMESPACE` 应保持为 `kubepilot`。若有意更改该配置，必须另行审慎调整 namespace Role/RoleBinding，不应扩大到集群级写权限。
+
+TokenRequest token 默认有效期 8h。重跑脚本生成/写入新 kubeconfig 是凭据轮换步骤，但并不独立撤销旧 token；TokenRequest token 不能单独即时撤销。等待 token 到期，删除 ServiceAccount 可使该身份令牌失效；删除全部相关 RBAC 绑定可移除该身份的权限。部署使用时，凭据只交给后端进程。独立的 `KubernetesClientProvider` 按 kubeconfig 路径/文件修改时间与大小、Context 复用进程内客户端；配置签名变化会重新初始化。`refresh_kubernetes_client()` 支持主动刷新；只对传输层错误或无 HTTP 状态的 API 异常刷新并重试一次，权限拒绝等明确 HTTP 状态不会触发刷新。初始化使用锁串行化；刷新失败时返回清晰的不可用错误，不复用旧实例。日志只写错误类型、Context 名等非凭据信息，不写 kubeconfig 内容、Token 或证书。不提供 kubeconfig 下载或前端凭据访问。
 
 ## API 与真实返回要点
 
@@ -30,15 +36,26 @@ FastAPI 后端（默认 :8000） ───── Kubernetes API（由后端凭�
 | `GET /api/v1/health/live` | 进程存活检查，`data.status` 为 `ok`；不检查依赖。 |
 | `GET /api/v1/health/ready` | 分别探测 PostgreSQL 和 Redis，`data` 包含 `status` 与 `dependencies.database.status`、`dependencies.redis.status`。依赖异常时 HTTP 503，返回 `readiness_check_failed` 和逐项状态。 |
 | `GET /api/v1/kubernetes/cluster` | 从 Kubernetes API 查询节点与版本，`data` 包含 `connected`、`current_context`、`server_version`、`node_count`、`ready_node_count`。 |
-| `GET /api/v1/kubernetes/nodes` | 返回节点数组；每项包含 `name`、`status`（`Ready`/`NotReady`）、`roles`、`kubelet_version` 以及 capacity/allocatable 的 CPU、内存、Pod 数和资源字典。 |
+| `GET /api/v1/kubernetes/nodes` | 返回节点数组；每项包含 `name`、`status`（`Ready`/`NotReady`）、`roles`、完整的 `labels` 键值映射、`kubelet_version` 以及 capacity/allocatable 的 CPU、内存、Pod 数和资源字典。没有 Labels 时返回空映射。 |
 | `GET /api/v1/kubernetes/pods` | 返回 `data.items`、`data.limit`、`data.continue_token`。支持可选参数 `namespace`、`node_name`、`phase`、`limit`（默认 100，范围 1–500）和 `continue_token`；每项包含 namespace、节点、阶段、IP、创建时间及容器镜像/状态/重启数/就绪标记。 |
+| `GET /api/v1/deployments` | 查询 Deployment 列表；可用 `namespace`、`name`、`label_selector` 筛选。按 Kubernetes RBAC 可读取集群范围中获授权的命名空间。 |
+| `GET /api/v1/deployments/{namespace}/{name}` | 查询指定 namespace/name 的 Deployment 详情。 |
+| `POST /api/v1/deployments` | 创建 Deployment，成功返回 HTTP 201。请求包含名称、namespace、replicas、container_name、image，可选 port、labels、CPU/内存 requests/limits。namespace 必须等于 `WORKLOAD_NAMESPACE`（默认 `kubepilot`）。 |
+| `PATCH /api/v1/deployments/{namespace}/{name}` | 部分更新 replicas、image、requests 或 limits；仅允许 `WORKLOAD_NAMESPACE`。 |
+| `DELETE /api/v1/deployments/{namespace}/{name}` | 删除 Deployment；仅允许 `WORKLOAD_NAMESPACE`。 |
+| `GET /api/v1/audits` | 查询审计记录；支持 `resource_type`、`resource_name`、`operation`、`status`、`start_time`、`end_time`、`page`、`page_size`（默认 20，范围 1–500）；返回 items、total、page、page_size。 |
+| `GET /api/v1/audits/{audit_id}` | 查询单条审计详情，不存在返回 HTTP 404。 |
 
-集群 API 请求失败时，后端使用通用 Kubernetes 错误响应，不把底层异常详情返回给客户端。前端状态来自 API 响应；界面不代表服务端主动推送或持续采样的实时流。
+集群 API 请求失败时，后端使用通用 Kubernetes 错误响应，不把底层异常详情返回给客户端。Deployment 写失败映射 Kubernetes 状态（例如 403/404/409），响应不暴露底层异常内容。前端状态来自 API 响应；界面不代表服务端主动推送或持续采样的实时流。
 
-## 持久化和迁移现状
+PostgreSQL Compose 的 `POSTGRES_DB`、`POSTGRES_USER`、`POSTGRES_PASSWORD`、宿主机 `POSTGRES_PORT` 均来自环境变量；未显式提供时数据库名/用户名/宿主端口默认是 `kubepilot`、`kubepilot`、`5432`，密码必须设置。
 
-SQLAlchemy engine 与 Redis 客户端按 `.env` 配置连接依赖。健康检查使用数据库 `SELECT 1` 和 Redis `PING`。Alembic 位于 `backend/migrations/`；当前 `0001_initial` 是空基线迁移（upgrade/downgrade 均无操作），没有业务表或业务数据持久化模型。
+## 持久化、审计和迁移
+
+SQLAlchemy engine 与 Redis 客户端按环境配置连接依赖。健康检查使用数据库 `SELECT 1` 和 Redis `PING`。Alembic 位于 `backend/migrations/`：`0001_initial` 是空基线，`0002_operation_audits` 创建 Deployment 操作审计表，`0003_audit_error_metadata` 增加错误类型和结束时间字段；启动有业务审计表的数据库前需执行 `python -m alembic -c backend/alembic.ini upgrade head`。
+
+每个 Deployment 写操作先提交状态为 `PENDING` 的审计记录，再调用 Kubernetes API；操作结束后尝试将记录更新为 `SUCCESS` 或 `FAILED`。这两个系统没有分布式事务：如果 Kubernetes 状态已提交而数据库最终审计状态提交失败，操作可能成功但记录仍为 `PENDING`（操作失败时也可能出现无法落下最终状态）。当前没有自动恢复/推断机制。运维人员应根据审计记录的资源、请求和时间，结合 Kubernetes 中 Deployment 实际状态及后端日志核对；确认结果后通过受控的数据库维护流程修正审计状态，不要把 `PENDING` 直接当作操作失败或重放依据。操作者字段来自 `DEV_OPERATOR`，默认 `local-dev`，只是配置标签，不证明请求者身份。
 
 ## 部署现状与边界
 
-仓库目前包含数据库/Redis Compose、本地运行的后端与前端、kind 集群配置及其创建/删除脚本。当前没有应用容器构建、Kubernetes Deployment/Service/Ingress 清单或 Helm chart，因此创建 kind 集群不等于部署了 Kubepilot。当前尚未真实部署验证；自动测试中的 Kubernetes 交互使用 mock，不能视为真实集群集成测试通过。
+仓库包含 PostgreSQL/Redis Compose、本地运行的后端与前端、kind 集群配置及创建/删除脚本，以及本地 Linux FastAPI 用的凭据脚本和 RBAC YAML。第一阶段已验证后端进程连接真实 kind 集群并读取 Cluster、Node、Pod；该历史验证不是 Phase 2.1 的 Deployment/RBAC 验证，也不是将应用部署到 kind。当前没有应用容器构建、Kubepilot 自身 Kubernetes Deployment/Service/Ingress 清单或 Helm chart；`deploy/rbac/kubepilot-api.yaml` 是后端访问目标集群的身份/权限配置，不是 Kubepilot 应用部署清单。自动化测试中的 Kubernetes 交互仍通过 Mock。

@@ -13,3 +13,6 @@ backend/.pytest_cache/
 frontend/node_modules/
 frontend/dist/
 *.tsbuildinfo
+.kube/
+*.kubeconfig
+kubepilot-api.conf

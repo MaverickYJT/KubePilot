@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubepilot-system
+  labels:
+    app.kubernetes.io/part-of: kubepilot
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubepilot
+  labels:
+    app.kubernetes.io/part-of: kubepilot
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubepilot-api
+  namespace: kubepilot-system
+  labels:
+    app.kubernetes.io/part-of: kubepilot
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubepilot-api-read
+  labels:
+    app.kubernetes.io/part-of: kubepilot
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods", "events"]
+    verbs: ["get", "list", "watch"]
+  - nonResourceURLs: ["/version"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubepilot-api-read
+  labels:
+    app.kubernetes.io/part-of: kubepilot
+subjects:
+  - kind: ServiceAccount
+    name: kubepilot-api
+    namespace: kubepilot-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubepilot-api-read
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubepilot-deployment-writer
+  namespace: kubepilot
+  labels:
+    app.kubernetes.io/part-of: kubepilot
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create", "patch", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubepilot-deployment-writer
+  namespace: kubepilot
+  labels:
+    app.kubernetes.io/part-of: kubepilot
+subjects:
+  - kind: ServiceAccount
+    name: kubepilot-api
+    namespace: kubepilot-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubepilot-deployment-writer

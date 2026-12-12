@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request
@@ -7,20 +8,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from kubernetes import config
 from kubernetes.client.exceptions import ApiException
 
-from app.api.v1 import cluster, health, nodes, pods
+from app.api.v1 import audits, cluster, deployments, health, nodes, pods
 from app.core.config import get_settings
+from app.core.logging_config import configure_logging
 from app.core.redis import create_redis
 from app.integrations.kubernetes.client import KubernetesClientUnavailable, KubernetesRequestError
 from app.schemas.common import ApiResponse, ErrorDetail
+
+configure_logging()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.redis = await create_redis()
+    logger.info("Application started")
     try:
         yield
     finally:
         await app.state.redis.aclose()
+        logger.info("Application stopped")
 
 
 settings = get_settings()
@@ -37,12 +44,15 @@ api_router.include_router(health.router)
 api_router.include_router(cluster.router)
 api_router.include_router(nodes.router)
 api_router.include_router(pods.router)
+api_router.include_router(deployments.router)
+api_router.include_router(audits.router)
 app.include_router(api_router, prefix=get_settings().api_v1_prefix)
 
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
-    error = ErrorDetail(code="http_error", message="Request failed")
+    message = exc.detail if isinstance(exc.detail, str) else "Request failed"
+    error = ErrorDetail(code="http_error", message=message)
     return JSONResponse(status_code=exc.status_code, content=ApiResponse(code=error.code, message=error.message, error=error).model_dump())
 
 
@@ -70,6 +80,7 @@ async def kubernetes_config_exception_handler(request: Request, exc: config.Conf
 
 @app.exception_handler(Exception)
 async def unexpected_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Unhandled request exception (%s)", type(exc).__name__)
     error = ErrorDetail(code="internal_error", message="Internal server error")
     return JSONResponse(status_code=500, content=ApiResponse(code=error.code, message=error.message, error=error).model_dump())
 

@@ -45,6 +45,7 @@ def list_nodes(api=None) -> list[NodeInfo]:
             memory_allocatable=str(node.status.allocatable["memory"]) if node.status.allocatable and "memory" in node.status.allocatable else None,
             pod_capacity=str(node.status.capacity["pods"]) if node.status.capacity and "pods" in node.status.capacity else None,
             pod_allocatable=str(node.status.allocatable["pods"]) if node.status.allocatable and "pods" in node.status.allocatable else None,
+            labels={key: str(value) for key, value in labels.items()},
             capacity={key: str(value) for key, value in (node.status.capacity or {}).items()},
             allocatable={key: str(value) for key, value in (node.status.allocatable or {}).items()},
         ))
