@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import OperationAudit
-from app.schemas.deployment import AuditInfo, AuditPage
+from app.schemas.deployment import AuditInfo, AuditPage, IdempotencyStatus
 
 logger = logging.getLogger(__name__)
 _SENSITIVE_KEYS = {"token", "password", "secret", "certificate", "private_key", "kubeconfig"}
@@ -174,3 +174,22 @@ def list_audits(
 def get_audit(db: Session, audit_id: int) -> AuditInfo | None:
     record = db.get(OperationAudit, audit_id)
     return _audit_info(record) if record is not None else None
+
+
+def get_idempotency_status(db: Session, request_id: str) -> IdempotencyStatus | None:
+    record = db.scalar(select(OperationAudit).where(OperationAudit.request_id == request_id))
+    if record is None:
+        return None
+    return IdempotencyStatus(
+        request_id=record.request_id,
+        action=record.action,
+        resource_type=record.resource_type,
+        resource_name=record.resource_name,
+        namespace=record.namespace,
+        status=record.status,
+        result_data=record.result_data,
+        error_type=record.error_type,
+        error_message=record.error_message,
+        created_at=record.created_at,
+        finished_at=record.finished_at,
+    )

@@ -1,4 +1,4 @@
-import type { ApiEnvelope, AuditPage, AuditRecord, DeploymentCreatePayload, DeploymentRecord, DeploymentUpdatePayload, NodeTaintsInfo } from '../types/api'
+import type { ApiEnvelope, AuditPage, AuditRecord, DeploymentCreatePayload, DeploymentRecord, DeploymentTracking, DeploymentUpdatePayload, NodeTaintsInfo } from '../types/api'
 import { http, unwrap } from './http'
 
 export async function fetchDeployments(filters: { namespace?: string; name?: string; label_selector?: string } = {}): Promise<DeploymentRecord[]> {
@@ -19,6 +19,11 @@ export async function fetchNodeTaints(name: string): Promise<NodeTaintsInfo> {
 
 export async function fetchDeployment(name: string, namespace: string): Promise<DeploymentRecord> {
   const { data } = await http.get<ApiEnvelope<DeploymentRecord>>(deploymentPath(namespace, name))
+  return unwrap(data)
+}
+
+export async function fetchDeploymentTracking(name: string, namespace: string): Promise<DeploymentTracking> {
+  const { data } = await http.get<ApiEnvelope<DeploymentTracking>>(`${deploymentPath(namespace, name)}/tracking`)
   return unwrap(data)
 }
 

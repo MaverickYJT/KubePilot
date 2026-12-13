@@ -17,6 +17,7 @@ export const router = createRouter({
         { path: 'nodes', name: 'nodes', component: NodesView, meta: { title: '节点' } },
         { path: 'pods', name: 'pods', component: PodsView, meta: { title: '工作负载' } },
         { path: 'deployments', name: 'deployments', component: DeploymentsView, meta: { title: '部署管理' } },
+        { path: 'deployments/:namespace/:name/tracking', name: 'deployment-tracking', component: () => import('../views/WorkloadTrackingView.vue'), meta: { title: '跟踪诊断' } },
         { path: 'audits', name: 'audits', component: AuditsView, meta: { title: '操作审计' } },
       ],
     },

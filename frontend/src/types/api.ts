@@ -215,3 +215,94 @@ export interface AuditPage {
   page: number
   page_size: number
 }
+
+export interface TrackingCondition {
+  status: string
+  reason?: string | null
+  message?: string | null
+  last_transition_time?: string | null
+}
+
+export interface TrackingTaint {
+  key: string
+  value?: string | null
+  effect: string
+}
+
+export interface TrackingNode {
+  name: string
+  ready: boolean
+  schedulable: boolean
+  allocatable: Record<string, string>
+  taints: TrackingTaint[]
+}
+
+export interface TrackingEvent {
+  uid: string
+  type: string
+  reason: string
+  message: string
+  first_timestamp?: string | null
+  last_timestamp?: string | null
+  count: number
+  source: string
+}
+
+export interface TrackingDiagnosis {
+  code: string
+  severity: string
+  title: string
+  message: string
+  evidence: string[]
+}
+
+export interface TrackingContainer {
+  name: string
+  image: string
+  state: string
+  restart_count: number
+  ready: boolean
+  waiting_reason?: string | null
+  waiting_message?: string | null
+}
+
+export interface TrackingPod {
+  name: string
+  namespace: string
+  uid: string
+  replica_set_name: string
+  phase: string
+  scheduled_condition?: TrackingCondition | null
+  node_name?: string | null
+  created_at?: string | null
+  start_time?: string | null
+  deletion_timestamp?: string | null
+  containers: TrackingContainer[]
+  node?: TrackingNode | null
+  events: TrackingEvent[]
+  diagnoses: TrackingDiagnosis[]
+}
+
+export interface TrackingReplicaSet {
+  name: string
+  uid: string
+  created_at?: string | null
+  deletion_timestamp?: string | null
+  desired_replicas: number
+  current_replicas: number
+  ready_replicas: number
+  available_replicas: number
+  pods: TrackingPod[]
+}
+
+export interface DeploymentTracking {
+  name: string
+  namespace: string
+  uid: string
+  observed_at: string
+  desired_replicas: number
+  current_replicas: number
+  ready_replicas: number
+  available_replicas: number
+  replica_sets: TrackingReplicaSet[]
+}

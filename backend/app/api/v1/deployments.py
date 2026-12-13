@@ -9,6 +9,7 @@ from app.db.session import get_db
 from app.integrations.kubernetes.client import (
     KubernetesClientUnavailable,
     KubernetesRequestError,
+    get_kubernetes_api,
     get_kubernetes_apps_api,
 )
 from app.schemas.common import ApiResponse
@@ -21,6 +22,7 @@ from app.services.deployments import (
     list_deployments,
     update_deployment,
 )
+from app.services.workload_tracking import get_workload_tracking
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/deployments", tags=["deployments"])
@@ -119,6 +121,11 @@ def list_all(
     return ApiResponse(data=DeploymentList(items=_read(
         lambda: list_deployments(namespace, name=name, label_selector=label_selector, api=api)
     )))
+
+
+@router.get("/{namespace}/{name}/tracking")
+def tracking(namespace: str, name: str, apps_api=Depends(get_kubernetes_apps_api), core_api=Depends(get_kubernetes_api)):
+    return ApiResponse(data=_read(lambda: get_workload_tracking(namespace, name, apps_api=apps_api, core_api=core_api)))
 
 
 @router.get("/{namespace}/{name}", response_model=ApiResponse[DeploymentInfo])

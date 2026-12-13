@@ -5,8 +5,8 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.schemas.common import ApiResponse
-from app.schemas.deployment import AuditInfo, AuditPage
-from app.services.audit import get_audit, list_audits
+from app.schemas.deployment import AuditInfo, AuditPage, IdempotencyStatus
+from app.services.audit import get_audit, get_idempotency_status, list_audits
 
 router = APIRouter(prefix="/audits", tags=["audits"])
 
@@ -36,6 +36,14 @@ def get_audits(
         page=page,
         page_size=page_size,
     ))
+
+
+@router.get("/request-status", response_model=ApiResponse[IdempotencyStatus])
+def get_request_status(request_id: str = Query(min_length=1, max_length=128), db: Session = Depends(get_db)):
+    record = get_idempotency_status(db, request_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Request status not found")
+    return ApiResponse(data=record)
 
 
 @router.get("/{audit_id}", response_model=ApiResponse[AuditInfo])

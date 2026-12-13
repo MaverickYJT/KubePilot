@@ -296,6 +296,11 @@ def test_successful_kubernetes_write_with_lost_response_is_marked_unknown_and_no
     assert audit.status == "UNKNOWN"
     assert audit.error_type == "OutcomeUnknown"
     assert audit.error_message == "Kubernetes operation outcome is unknown"
+    status = client.get("/api/v1/audits/request-status", params={"request_id": "lost-response"})
+    assert status.status_code == 200
+    assert status.json()["data"]["status"] == "UNKNOWN"
+    assert status.json()["data"]["resource_name"] == "api"
+    assert status.json()["data"]["result_data"] is None
 
 
 def test_idempotent_audit_finish_database_error_leaves_pending_and_blocks_replay(client, db_session, monkeypatch):
@@ -320,6 +325,57 @@ def test_idempotent_audit_finish_database_error_leaves_pending_and_blocks_replay
     assert audit.status == "PENDING"
     assert retry.status_code == 409
     api.create_namespaced_deployment.assert_called_once()
+    status = client.get("/api/v1/audits/request-status", params={"request_id": "audit-db-failure"})
+    assert status.status_code == 200
+    assert status.json()["data"]["status"] == "PENDING"
+    assert status.json()["data"]["result_data"] is None
+
+
+def test_request_status_api_returns_success_result_and_unknown_states(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.return_value = _deployment()
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+    payload = {"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1"}
+    response = client.post("/api/v1/deployments", headers={"Idempotency-Key": "status-success"}, json=payload)
+    assert response.status_code == 201
+
+    status = client.get("/api/v1/audits/request-status", params={"request_id": "status-success"})
+    assert status.status_code == 200
+    assert status.json()["data"]["status"] == "SUCCESS"
+    assert status.json()["data"]["result_data"] == response.json()["data"]
+    assert "request_fingerprint" not in status.json()["data"]
+    assert "request_payload" not in status.json()["data"]
+
+    unknown = OperationAudit(
+        action="CREATE", resource_type="deployment", resource_name="api", namespace="kubepilot",
+        operator="local-dev", status="UNKNOWN", request_data={}, request_id="status-unknown",
+        request_fingerprint="fingerprint", error_type="OutcomeUnknown", error_message="Kubernetes operation outcome is unknown",
+    )
+    db_session.add(unknown)
+    db_session.commit()
+    unknown_status = client.get("/api/v1/audits/request-status", params={"request_id": "status-unknown"})
+    assert unknown_status.status_code == 200
+    assert unknown_status.json()["data"]["status"] == "UNKNOWN"
+    assert unknown_status.json()["data"]["result_data"] is None
+    assert unknown_status.json()["data"]["error_type"] == "OutcomeUnknown"
+
+
+def test_request_status_api_reports_pending_and_unknown_requests(client, db_session):
+    for request_id, status in (("status-pending", "PENDING"), ("status-failed", "FAILED")):
+        db_session.add(OperationAudit(
+            action="UPDATE", resource_type="deployment", resource_name="api", namespace="kubepilot",
+            operator="local-dev", status=status, request_data={"image": "v2"}, request_id=request_id,
+            request_fingerprint="fingerprint",
+        ))
+    db_session.commit()
+
+    for request_id, expected in (("status-pending", "PENDING"), ("status-failed", "FAILED")):
+        response = client.get("/api/v1/audits/request-status", params={"request_id": request_id})
+        assert response.status_code == 200
+        assert response.json()["data"]["status"] == expected
+
+    assert client.get("/api/v1/audits/request-status", params={"request_id": "missing"}).status_code == 404
+    assert client.get("/api/v1/audits/request-status").status_code == 422
 
 
 def test_pending_audit_committed_before_call(db_session):

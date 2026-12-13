@@ -274,6 +274,20 @@ class DeploymentList(BaseModel):
     items: list[DeploymentSummary]
 
 
+class IdempotencyStatus(BaseModel):
+    request_id: str
+    action: str
+    resource_type: str
+    resource_name: str
+    namespace: str
+    status: str
+    result_data: dict[str, Any] | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+    created_at: datetime
+    finished_at: datetime | None = None
+
+
 class AuditInfo(BaseModel):
     id: int
     resource_type: str

@@ -9,7 +9,7 @@ from kubernetes.client.exceptions import ApiException
 
 from app.db.session import engine
 from app.main import app
-from app.integrations.kubernetes.client import get_kubernetes_api, kubernetes_client_provider
+from app.integrations.kubernetes.client import get_kubernetes_api, get_kubernetes_apps_api, kubernetes_client_provider
 
 
 class FakeRedis:
@@ -192,6 +192,41 @@ def test_pods_filters_and_pagination(client):
         "data": None,
         "error": {"code": "validation_error", "message": "Invalid request parameters"},
     }
+
+
+def test_workload_tracking_api_returns_owner_linked_resources(client):
+    deployment = SimpleNamespace(
+        metadata=SimpleNamespace(uid="deployment-uid"),
+        spec=SimpleNamespace(replicas=1, selector=SimpleNamespace(match_labels={"app": "demo"}, match_expressions=[])),
+        status=SimpleNamespace(replicas=1, ready_replicas=0, available_replicas=0),
+    )
+    replica_set = SimpleNamespace(
+        metadata=SimpleNamespace(name="demo-rs", uid="rs-uid", owner_references=[SimpleNamespace(uid="deployment-uid", controller=True)], creation_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), deletion_timestamp=None),
+        spec=SimpleNamespace(replicas=1, selector=SimpleNamespace(match_labels={"app": "demo"}, match_expressions=[])),
+        status=SimpleNamespace(replicas=1, ready_replicas=0, available_replicas=0),
+    )
+    pod = SimpleNamespace(
+        metadata=SimpleNamespace(name="demo-pod", namespace="kubepilot", uid="pod-uid", owner_references=[SimpleNamespace(uid="rs-uid", controller=True)], creation_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), deletion_timestamp=None),
+        spec=SimpleNamespace(containers=[SimpleNamespace(name="app", image="example:v1", resources=SimpleNamespace(requests={"cpu": "100m"}))], node_name=None, node_selector={}, affinity=None, tolerations=[]),
+        status=SimpleNamespace(phase="Pending", conditions=[], container_statuses=[], start_time=None),
+    )
+    apps_api = Mock()
+    apps_api.read_namespaced_deployment.return_value = deployment
+    apps_api.list_namespaced_replica_set.return_value.items = [replica_set]
+    core_api = Mock()
+    core_api.list_namespaced_pod.return_value.items = [pod]
+    core_api.list_namespaced_event.return_value.items = []
+    core_api.list_node.return_value.items = []
+    app.dependency_overrides[get_kubernetes_apps_api] = lambda: apps_api
+    app.dependency_overrides[get_kubernetes_api] = lambda: core_api
+
+    response = client.get("/api/v1/deployments/kubepilot/demo/tracking")
+
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert payload["desired_replicas"] == 1
+    assert payload["replica_sets"][0]["pods"][0]["phase"] == "Pending"
+    assert payload["replica_sets"][0]["pods"][0]["diagnoses"][0]["code"] == "pending_not_proven_unschedulable"
 
 
 def test_kubernetes_error_does_not_expose_details(client):
