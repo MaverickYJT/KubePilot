@@ -30,7 +30,7 @@ def test_restricted_kind_deployment_audit_lifecycle(monkeypatch):
 
     with TestClient(app) as client:
         try:
-            response = client.post("/api/v1/deployments", json={
+            response = client.post("/api/v1/deployments", headers={"Idempotency-Key": f"{name}-create"}, json={
                 "namespace": "kubepilot",
                 "name": name,
                 "replicas": 1,
@@ -42,7 +42,7 @@ def test_restricted_kind_deployment_audit_lifecycle(monkeypatch):
             assert response.status_code == 201, response.text
             created = True
 
-            conflict = client.post("/api/v1/deployments", json={
+            conflict = client.post("/api/v1/deployments", headers={"Idempotency-Key": f"{name}-conflict"}, json={
                 "namespace": "kubepilot",
                 "name": name,
                 "replicas": 1,
@@ -51,7 +51,9 @@ def test_restricted_kind_deployment_audit_lifecycle(monkeypatch):
             })
             assert conflict.status_code == 409, conflict.text
 
-            updated = client.patch(f"/api/v1/deployments/kubepilot/{name}", json={
+            current = client.get(f"/api/v1/deployments/kubepilot/{name}").json()["data"]
+            updated = client.patch(f"/api/v1/deployments/kubepilot/{name}", headers={"Idempotency-Key": f"{name}-update"}, json={
+                "resource_version": current["resource_version"],
                 "replicas": 2,
                 "image": "registry.k8s.io/pause:3.9",
                 "requests": {"cpu": "100m", "memory": "24Mi"},
@@ -75,7 +77,7 @@ def test_restricted_kind_deployment_audit_lifecycle(monkeypatch):
                 time.sleep(2)
             assert pod_found, "Kubernetes did not create a Pod for the test Deployment"
 
-            deleted = client.delete(f"/api/v1/deployments/kubepilot/{name}")
+            deleted = client.delete(f"/api/v1/deployments/kubepilot/{name}", headers={"Idempotency-Key": f"{name}-delete"})
             assert deleted.status_code == 200, deleted.text
             created = False
 
@@ -89,5 +91,5 @@ def test_restricted_kind_deployment_audit_lifecycle(monkeypatch):
             assert [record["status"] for record in records].count("SUCCESS") == 3
         finally:
             if created:
-                cleanup = client.delete(f"/api/v1/deployments/kubepilot/{name}")
+                cleanup = client.delete(f"/api/v1/deployments/kubepilot/{name}", headers={"Idempotency-Key": f"{name}-cleanup"})
                 assert cleanup.status_code in {200, 404}

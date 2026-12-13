@@ -1,8 +1,10 @@
+import hashlib
+import json
 import logging
 from datetime import datetime
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import OperationAudit
@@ -21,6 +23,54 @@ def _sanitize_payload(value):
     if isinstance(value, list):
         return [_sanitize_payload(item) for item in value]
     return value
+
+
+def _request_fingerprint(*, action: str, resource_name: str, namespace: str, operator: str, request_data: dict) -> str:
+    canonical = json.dumps(
+        {"action": action, "resource_name": resource_name, "namespace": namespace, "operator": operator, "request_data": request_data},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def acquire_idempotent_audit(
+    db: Session, *, request_id: str, action: str, resource_name: str, namespace: str, operator: str, request_data: dict
+) -> tuple[OperationAudit, bool]:
+    sanitized = _sanitize_payload(request_data)
+    fingerprint = _request_fingerprint(
+        action=action, resource_name=resource_name, namespace=namespace, operator=operator, request_data=request_data
+    )
+    record = OperationAudit(
+        action=action,
+        resource_type="deployment",
+        resource_name=resource_name,
+        namespace=namespace,
+        operator=operator,
+        status="PENDING",
+        request_data=sanitized,
+        request_id=request_id,
+        request_fingerprint=fingerprint,
+    )
+    db.add(record)
+    try:
+        db.commit()
+        return record, True
+    except IntegrityError:
+        db.rollback()
+        record = db.scalar(select(OperationAudit).where(OperationAudit.request_id == request_id))
+        if record is None:
+            raise
+        if record.request_fingerprint != fingerprint:
+            raise IdempotencyConflict("request_id is already associated with a different request")
+        return record, False
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+
+class IdempotencyConflict(Exception):
+    pass
 
 
 def start_audit(db: Session, *, action: str, resource_name: str, namespace: str, operator: str, request_data: dict) -> OperationAudit:
@@ -46,10 +96,13 @@ def finish_audit(
     status: str,
     error_type: str | None = None,
     error_message: str | None = None,
+    result_data: dict | None = None,
+    strict: bool = False,
 ) -> None:
     audit.status = status
     audit.error_type = error_type
     audit.error_message = error_message
+    audit.result_data = result_data
     audit.finished_at = datetime.now().astimezone()
     try:
         db.commit()
@@ -63,6 +116,8 @@ def finish_audit(
             audit.resource_name,
             type(exc).__name__,
         )
+        if strict:
+            raise
 
 
 def _audit_info(record: OperationAudit) -> AuditInfo:

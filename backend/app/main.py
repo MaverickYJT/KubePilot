@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from kubernetes import config
 from kubernetes.client.exceptions import ApiException
 
-from app.api.v1 import audits, cluster, deployments, health, nodes, pods
+from app.api.v1 import audits, cluster, deployments, health, node_taints, nodes, pods
 from app.core.config import get_settings
 from app.core.logging_config import configure_logging
 from app.core.redis import create_redis
@@ -43,6 +43,7 @@ api_router = APIRouter()
 api_router.include_router(health.router)
 api_router.include_router(cluster.router)
 api_router.include_router(nodes.router)
+api_router.include_router(node_taints.router)
 api_router.include_router(pods.router)
 api_router.include_router(deployments.router)
 api_router.include_router(audits.router)

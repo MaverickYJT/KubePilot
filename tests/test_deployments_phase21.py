@@ -15,7 +15,7 @@ from app.db.session import Base, get_db
 from app.integrations.kubernetes.client import KubernetesRequestError, get_kubernetes_apps_api
 from app.main import app
 from app.schemas.deployment import DeploymentCreate
-from app.services.audit import finish_audit, start_audit
+from app.services.audit import acquire_idempotent_audit, finish_audit, start_audit
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def client(db_session, monkeypatch):
 def _deployment(name="api", namespace="kubepilot"):
     container = SimpleNamespace(name="api", image="example:v1", ports=[], resources=SimpleNamespace(requests={}, limits={}))
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name, namespace=namespace, uid="uid", creation_timestamp=datetime(2026, 1, 1), labels={"app": name}),
+        metadata=SimpleNamespace(name=name, namespace=namespace, uid="uid", creation_timestamp=datetime(2026, 1, 1), labels={"app": name}, resource_version="42"),
         spec=SimpleNamespace(replicas=2, selector=SimpleNamespace(match_labels={"app": name}), template=SimpleNamespace(metadata=SimpleNamespace(labels={"app": name}), spec=SimpleNamespace(containers=[container]))),
         status=SimpleNamespace(replicas=2, ready_replicas=1, available_replicas=1, updated_replicas=2, conditions=[]),
     )
@@ -71,7 +71,7 @@ def test_create_uses_expected_payload_and_audits_namespace(client, db_session, m
     api.create_namespaced_deployment.return_value = _deployment()
     monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
 
-    response = client.post("/api/v1/deployments", json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1", "requests": {"cpu": "250m"}})
+    response = client.post("/api/v1/deployments", headers={"Idempotency-Key": "create-api-ok"}, json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1", "requests": {"cpu": "250m"}})
 
     assert response.status_code == 201
     assert response.json()["data"]["metadata"]["namespace"] == "kubepilot"
@@ -80,7 +80,7 @@ def test_create_uses_expected_payload_and_audits_namespace(client, db_session, m
 
 
 def test_create_namespace_mismatch_does_not_create_audit(client, db_session):
-    response = client.post("/api/v1/deployments", json={"name": "api", "namespace": "attacker", "container_name": "api", "image": "example:v1"})
+    response = client.post("/api/v1/deployments", headers={"Idempotency-Key": "create-api-denied"}, json={"name": "api", "namespace": "attacker", "container_name": "api", "image": "example:v1"})
     assert response.status_code == 403
     assert db_session.query(OperationAudit).count() == 0
 
@@ -97,7 +97,7 @@ def test_list_and_detail_convert_sdk_objects_to_dtos(client):
     assert listed.status_code == detail.status_code == 200
     summary = listed.json()["data"]["items"][0]
     assert {"uid", "updated_replicas", "created_at", "selector", "conditions"}.issubset(summary)
-    assert set(detail.json()["data"]) == {"metadata", "spec", "status", "replicas", "selector", "pod_template", "container_info", "resources", "conditions"}
+    assert set(detail.json()["data"]) == {"metadata", "spec", "status", "replicas", "selector", "pod_template", "container_info", "resources", "conditions", "resource_version"}
     api.list_namespaced_deployment.assert_called_once_with(namespace="kubepilot", field_selector="metadata.name=api", label_selector="app=api")
     api.read_namespaced_deployment.assert_called_once_with(name="api", namespace="kubepilot")
 
@@ -108,16 +108,36 @@ def test_patch_delete_use_exact_path_and_write_namespace_lock(client, db_session
     api.patch_namespaced_deployment.return_value = _deployment()
     monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
 
-    denied = client.patch("/api/v1/deployments/other/api", json={"image": "example:v2"})
+    denied = client.patch("/api/v1/deployments/other/api", headers={"Idempotency-Key": "update-denied"}, json={"resource_version": "42", "image": "example:v2"})
     assert denied.status_code == 403
     assert db_session.query(OperationAudit).count() == 0
 
-    response = client.patch("/api/v1/deployments/kubepilot/api", json={"image": "example:v2"})
+    response = client.patch("/api/v1/deployments/kubepilot/api", headers={"Idempotency-Key": "update-ok"}, json={"resource_version": "42", "image": "example:v2"})
     assert response.status_code == 200
     api.delete_namespaced_deployment.return_value = None
-    response = client.delete("/api/v1/deployments/kubepilot/api")
+    response = client.delete("/api/v1/deployments/kubepilot/api", headers={"Idempotency-Key": "delete-ok"})
     assert response.status_code == 200
     assert api.delete_namespaced_deployment.call_args.kwargs == {"name": "api", "namespace": "kubepilot"}
+
+
+def test_patch_rejects_stale_resource_version_without_overwriting_new_state(client, db_session, monkeypatch):
+    api = Mock()
+    current = _deployment()
+    current.spec.replicas = 5
+    current.metadata.resource_version = "43"
+    api.read_namespaced_deployment.return_value = current
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+
+    response = client.patch(
+        "/api/v1/deployments/kubepilot/api",
+        headers={"Idempotency-Key": "stale-update"},
+        json={"resource_version": "42", "scheduling": {"tolerations": []}},
+    )
+
+    assert response.status_code == 409
+    api.patch_namespaced_deployment.assert_not_called()
+    assert current.spec.replicas == 5
+    assert db_session.query(OperationAudit).one().status == "FAILED"
 
 
 def test_kubernetes_error_mapping_and_audit_sanitization(client, db_session, monkeypatch):
@@ -125,7 +145,7 @@ def test_kubernetes_error_mapping_and_audit_sanitization(client, db_session, mon
     api.create_namespaced_deployment.side_effect = KubernetesRequestError(409)
     monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
 
-    response = client.post("/api/v1/deployments", json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "private-image"})
+    response = client.post("/api/v1/deployments", headers={"Idempotency-Key": "create-api-conflict"}, json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "private-image"})
 
     assert response.status_code == 409
     assert "private-image" not in response.text
@@ -143,6 +163,163 @@ def test_success_audit_commit_failure_is_logged_and_swallowed(db_session, caplog
     finish_audit(db_session, audit, status="SUCCESS")
     assert "Unable to persist deployment audit status" in caplog.text
     assert "private database details" not in caplog.text
+
+
+def test_idempotent_audit_replays_success_without_second_kubernetes_write(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.return_value = _deployment()
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+    payload = {"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1"}
+    headers = {"Idempotency-Key": "same-create"}
+
+    first = client.post("/api/v1/deployments", headers=headers, json=payload)
+    second = client.post("/api/v1/deployments", headers=headers, json=payload)
+
+    assert first.status_code == second.status_code == 201
+    assert first.json()["data"] == second.json()["data"]
+    api.create_namespaced_deployment.assert_called_once()
+    audit = db_session.query(OperationAudit).one()
+    assert audit.status == "SUCCESS"
+    assert audit.result_data == first.json()["data"]
+
+
+def test_same_request_id_concurrent_api_calls_execute_one_write(client, db_session, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered = Event()
+    release = Event()
+    api = Mock()
+    def create_once(**kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return _deployment()
+    api.create_namespaced_deployment.side_effect = create_once
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+    payload = {"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1"}
+    headers = {"Idempotency-Key": "parallel-same-request"}
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first_future = executor.submit(client.post, "/api/v1/deployments", headers=headers, json=payload)
+        assert entered.wait(timeout=5)
+        second = client.post("/api/v1/deployments", headers=headers, json=payload)
+        release.set()
+        first = first_future.result(timeout=5)
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+    api.create_namespaced_deployment.assert_called_once()
+    assert db_session.query(OperationAudit).one().status == "SUCCESS"
+
+
+def test_idempotency_key_reuse_with_different_request_conflicts(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.return_value = _deployment()
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+    headers = {"Idempotency-Key": "key-reuse"}
+    first = client.post("/api/v1/deployments", headers=headers, json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1"})
+    second = client.post("/api/v1/deployments", headers=headers, json={"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v2"})
+    assert first.status_code == 201
+    assert second.status_code == 409
+    api.create_namespaced_deployment.assert_called_once()
+    assert db_session.query(OperationAudit).one().status == "SUCCESS"
+
+
+def test_idempotent_request_id_is_unique_under_concurrent_acquisition(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy.orm import Session
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'idempotency.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    def acquire():
+        with Session(engine) as session:
+            return acquire_idempotent_audit(
+                session, request_id="race-key", action="DELETE", resource_name="api", namespace="kubepilot", operator="local-dev", request_data={}
+            )[0].id
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        identifiers = list(executor.map(lambda _: acquire(), range(2)))
+    with Session(engine) as session:
+        assert identifiers[0] == identifiers[1]
+        assert session.query(OperationAudit).filter_by(request_id="race-key").count() == 1
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+def test_failed_idempotent_request_is_not_replayed_by_api(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.side_effect = KubernetesRequestError(403)
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+    payload = {"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1"}
+    headers = {"Idempotency-Key": "failed-once"}
+
+    first = client.post("/api/v1/deployments", headers=headers, json=payload)
+    retry = client.post("/api/v1/deployments", headers=headers, json=payload)
+
+    assert first.status_code == 403
+    assert retry.status_code == 409
+    api.create_namespaced_deployment.assert_called_once()
+    assert db_session.query(OperationAudit).one().status == "FAILED"
+
+
+def test_pending_and_failed_idempotency_requests_are_never_replayed(db_session):
+    pending, acquired = acquire_idempotent_audit(
+        db_session, request_id="pending-key", action="UPDATE", resource_name="api", namespace="kubepilot", operator="local-dev", request_data={"image": "v2"}
+    )
+    assert acquired
+    duplicate, acquired = acquire_idempotent_audit(
+        db_session, request_id="pending-key", action="UPDATE", resource_name="api", namespace="kubepilot", operator="local-dev", request_data={"image": "v2"}
+    )
+    assert duplicate.id == pending.id and not acquired and duplicate.status == "PENDING"
+    finish_audit(db_session, pending, status="FAILED", error_type="KubernetesError")
+    duplicate, acquired = acquire_idempotent_audit(
+        db_session, request_id="pending-key", action="UPDATE", resource_name="api", namespace="kubepilot", operator="local-dev", request_data={"image": "v2"}
+    )
+    assert duplicate.status == "FAILED" and not acquired
+
+
+def test_successful_kubernetes_write_with_lost_response_is_marked_unknown_and_not_replayed(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.side_effect = KubernetesRequestError(502, outcome_unknown=True)
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+    payload = {"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1"}
+    headers = {"Idempotency-Key": "lost-response"}
+
+    first = client.post("/api/v1/deployments", headers=headers, json=payload)
+    retry = client.post("/api/v1/deployments", headers=headers, json=payload)
+
+    assert first.status_code == 503
+    assert retry.status_code == 409
+    api.create_namespaced_deployment.assert_called_once()
+    audit = db_session.query(OperationAudit).one()
+    assert audit.status == "UNKNOWN"
+    assert audit.error_type == "OutcomeUnknown"
+    assert audit.error_message == "Kubernetes operation outcome is unknown"
+
+
+def test_idempotent_audit_finish_database_error_leaves_pending_and_blocks_replay(client, db_session, monkeypatch):
+    api = Mock()
+    api.create_namespaced_deployment.return_value = _deployment()
+    monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
+    original_commit = db_session.commit
+    commits = {"count": 0}
+    def fail_finish_commit():
+        commits["count"] += 1
+        if commits["count"] == 1:
+            return original_commit()
+        raise SQLAlchemyError("db unavailable")
+    db_session.commit = Mock(side_effect=fail_finish_commit)
+    payload = {"name": "api", "namespace": "kubepilot", "container_name": "api", "image": "example:v1"}
+    headers = {"Idempotency-Key": "audit-db-failure"}
+    response = client.post("/api/v1/deployments", headers=headers, json=payload)
+    db_session.commit = original_commit
+    audit = db_session.query(OperationAudit).one()
+    retry = client.post("/api/v1/deployments", headers=headers, json=payload)
+    assert response.status_code == 503
+    assert audit.status == "PENDING"
+    assert retry.status_code == 409
+    api.create_namespaced_deployment.assert_called_once()
 
 
 def test_pending_audit_committed_before_call(db_session):

@@ -17,8 +17,9 @@ class KubernetesClientUnavailable(Exception):
 
 
 class KubernetesRequestError(Exception):
-    def __init__(self, status_code: int):
+    def __init__(self, status_code: int, *, outcome_unknown: bool = False):
         self.status_code = status_code
+        self.outcome_unknown = outcome_unknown
 
 
 @dataclass(frozen=True)
@@ -106,9 +107,9 @@ kubernetes_client_provider = KubernetesClientProvider()
 
 def _raise_kubernetes_request_error(exc: Exception) -> None:
     if isinstance(exc, ApiException) and isinstance(exc.status, int) and 400 <= exc.status < 600:
-        raise KubernetesRequestError(exc.status) from exc
+        raise KubernetesRequestError(exc.status, outcome_unknown=exc.status >= 500) from exc
     if isinstance(exc, (ApiException, HTTPError, OSError)):
-        raise KubernetesRequestError(502) from exc
+        raise KubernetesRequestError(502, outcome_unknown=True) from exc
 
 
 def _is_connection_failure(exc: Exception) -> bool:
@@ -156,7 +157,11 @@ def call_kubernetes_api(call, *args, **kwargs):
         return call(*args, **kwargs)
     except (ApiException, HTTPError, OSError) as exc:
         bound_api = getattr(call, "__self__", None)
-        if _is_connection_failure(exc) and isinstance(bound_api, (client.CoreV1Api, client.AppsV1Api)):
+        if (
+            _is_connection_failure(exc)
+            and isinstance(bound_api, (client.CoreV1Api, client.AppsV1Api))
+            and getattr(call, "__name__", "").startswith(("read_", "list_"))
+        ):
             logger.warning("Kubernetes connection failed; refreshing client (%s)", type(exc).__name__)
             try:
                 refreshed_api = (

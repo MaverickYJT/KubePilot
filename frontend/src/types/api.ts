@@ -28,6 +28,18 @@ export interface Cluster {
   version?: string | null
 }
 
+export interface NodeTaint {
+  key: string
+  value?: string | null
+  effect: string
+  time_added?: string | null
+}
+
+export interface NodeTaintsInfo {
+  name: string
+  taints: NodeTaint[]
+}
+
 export interface NodeRecord {
   name: string
   status?: string
@@ -92,13 +104,50 @@ export interface DeploymentContainer {
   resources?: { requests?: Record<string, string>; limits?: Record<string, string>; [key: string]: unknown }
 }
 
+export interface NodeSelectorRequirement {
+  key: string
+  operator: 'In' | 'NotIn' | 'Exists' | 'DoesNotExist' | 'Gt' | 'Lt'
+  values: string[]
+}
+
+export interface NodeSelectorTerm {
+  match_expressions: NodeSelectorRequirement[]
+  match_fields?: NodeSelectorRequirement[]
+}
+
+export interface PreferredNodeSelectorTerm {
+  weight: number
+  preference: NodeSelectorTerm
+}
+
+export interface NodeAffinity {
+  required?: NodeSelectorTerm[] | null
+  preferred?: PreferredNodeSelectorTerm[]
+}
+
+export interface Toleration {
+  key: string
+  operator: 'Equal' | 'Exists'
+  value: string
+  effect: '' | 'NoSchedule' | 'PreferNoSchedule' | 'NoExecute'
+  toleration_seconds?: number | null
+}
+
+export interface Scheduling {
+  node_selector: Record<string, string>
+  node_affinity?: NodeAffinity | null
+  tolerations: Toleration[]
+}
+
 export interface DeploymentPodTemplate {
   labels?: Record<string, string>
   containers?: DeploymentContainer[]
+  scheduling?: Scheduling
 }
 
 export interface DeploymentRecord {
   metadata?: DeploymentMetadata
+  resource_version?: string
   name?: string
   namespace?: string
   labels?: Record<string, string>
@@ -132,13 +181,16 @@ export interface DeploymentCreatePayload {
   labels?: Record<string, string>
   requests?: Record<string, string>
   limits?: Record<string, string>
+  scheduling?: Scheduling
 }
 
 export interface DeploymentUpdatePayload {
+  resource_version: string
   replicas?: number
   image?: string
   requests?: Record<string, string>
   limits?: Record<string, string>
+  scheduling?: Scheduling
 }
 
 export interface AuditRecord {

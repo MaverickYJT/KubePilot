@@ -15,3 +15,15 @@ class NodeInfo(BaseModel):
     labels: dict[str, str] = Field(default_factory=dict)
     capacity: dict[str, str] = Field(default_factory=dict)
     allocatable: dict[str, str] = Field(default_factory=dict)
+
+
+class NodeTaintInfo(BaseModel):
+    key: str
+    value: str | None = None
+    effect: str
+    time_added: str | None = None
+
+
+class NodeTaintsInfo(BaseModel):
+    name: str
+    taints: list[NodeTaintInfo] = Field(default_factory=list)

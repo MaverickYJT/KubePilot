@@ -111,3 +111,19 @@ def test_connection_failure_refreshes_once_and_retries(monkeypatch):
 
     assert call_kubernetes_api(failing.list_node) == "connected"
     refresh.assert_called_once()
+
+
+def test_connection_failure_does_not_retry_write(monkeypatch):
+    class FailingAppsApi(client.AppsV1Api):
+        def patch_namespaced_deployment(self, name, namespace, body):
+            raise ApiException(status=None, reason="connection reset")
+
+    api = FailingAppsApi()
+    refresh = Mock()
+    monkeypatch.setattr("app.integrations.kubernetes.client.kubernetes_client_provider.refresh_apps_api", refresh)
+
+    with pytest.raises(KubernetesRequestError) as exc_info:
+        call_kubernetes_api(api.patch_namespaced_deployment, name="web", namespace="kubepilot", body={})
+
+    assert exc_info.value.status_code == 502
+    refresh.assert_not_called()

@@ -57,6 +57,107 @@ class ResourceRequirements(StrictSchema):
         return self
 
 
+_LABEL_KEY = re.compile(r"^(?:[a-z0-9](?:[-a-z0-9]*[a-z0-9])?\.)*[a-z0-9](?:[-a-z0-9]*[a-z0-9])?/[A-Za-z0-9](?:[-_.A-Za-z0-9]*[A-Za-z0-9])?$|^[A-Za-z0-9](?:[-_.A-Za-z0-9]*[A-Za-z0-9])?$")
+_LABEL_VALUE = re.compile(r"^(?:[A-Za-z0-9](?:[-_.A-Za-z0-9]*[A-Za-z0-9])?)?$")
+
+
+def _valid_label_key(value: str) -> bool:
+    if not _LABEL_KEY.fullmatch(value):
+        return False
+    if "/" not in value:
+        return len(value) <= 63
+    prefix, name = value.split("/", 1)
+    return len(prefix) <= 253 and all(len(part) <= 63 for part in prefix.split(".")) and len(name) <= 63
+
+
+def _valid_label_value(value: str) -> bool:
+    return len(value) <= 63 and bool(_LABEL_VALUE.fullmatch(value))
+
+
+class NodeSelectorRequirement(StrictSchema):
+    key: str = Field(min_length=1, max_length=317)
+    operator: str
+    values: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_operator_values(self):
+        if not _valid_label_key(self.key):
+            raise ValueError("Invalid node selector label key")
+        if self.operator not in {"In", "NotIn", "Exists", "DoesNotExist", "Gt", "Lt"}:
+            raise ValueError("Unsupported node selector operator")
+        if self.operator in {"In", "NotIn"} and not self.values:
+            raise ValueError(f"{self.operator} requires at least one value")
+        if self.operator in {"Exists", "DoesNotExist"} and self.values:
+            raise ValueError(f"{self.operator} does not accept values")
+        if self.operator in {"Gt", "Lt"}:
+            if len(self.values) != 1 or not re.fullmatch(r"-?(?:0|[1-9][0-9]*)", self.values[0]):
+                raise ValueError(f"{self.operator} requires one integer value")
+        if any(not _valid_label_value(value) for value in self.values):
+            raise ValueError("Invalid node selector label value")
+        return self
+
+
+class NodeSelectorTerm(StrictSchema):
+    match_expressions: list[NodeSelectorRequirement] = Field(default_factory=list)
+    match_fields: list[NodeSelectorRequirement] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def require_requirement(self):
+        if not self.match_expressions and not self.match_fields:
+            raise ValueError("A node selector term must contain a requirement")
+        if any(item.key != "metadata.name" for item in self.match_fields):
+            raise ValueError("Node match_fields only supports metadata.name")
+        if any(item.operator in {"Gt", "Lt"} for item in self.match_fields):
+            raise ValueError("Node match_fields does not support Gt or Lt")
+        return self
+
+
+class PreferredNodeSelectorTerm(StrictSchema):
+    weight: int = Field(ge=1, le=100)
+    preference: NodeSelectorTerm
+
+
+class NodeAffinity(StrictSchema):
+    required: list[NodeSelectorTerm] | None = None
+    preferred: list[PreferredNodeSelectorTerm] = Field(default_factory=list)
+
+
+class Toleration(StrictSchema):
+    key: str = Field(default="", max_length=317)
+    operator: str = "Equal"
+    value: str = Field(default="", pattern=_LABEL_VALUE.pattern)
+    effect: str = Field(default="", pattern=r"^(|NoSchedule|PreferNoSchedule|NoExecute)$")
+    toleration_seconds: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_toleration(self):
+        if self.operator not in {"Equal", "Exists"}:
+            raise ValueError("Toleration operator must be Equal or Exists")
+        if self.key and not _valid_label_key(self.key):
+            raise ValueError("Invalid toleration key")
+        if not _valid_label_value(self.value):
+            raise ValueError("Invalid toleration value")
+        if self.operator == "Exists" and self.value:
+            raise ValueError("Exists tolerations cannot have a value")
+        if not self.key and self.operator != "Exists":
+            raise ValueError("An empty toleration key requires Exists")
+        if self.toleration_seconds is not None and self.effect != "NoExecute":
+            raise ValueError("toleration_seconds is only valid for NoExecute")
+        return self
+
+
+class Scheduling(StrictSchema):
+    node_selector: dict[str, str] = Field(default_factory=dict)
+    node_affinity: NodeAffinity | None = None
+    tolerations: list[Toleration] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_selector(self):
+        if any(not _valid_label_key(key) or not _valid_label_value(value) for key, value in self.node_selector.items()):
+            raise ValueError("Invalid node selector label key or value")
+        return self
+
+
 class DeploymentCreate(StrictSchema):
     name: str = Field(min_length=1, max_length=253, pattern=r"^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$")
     namespace: str = Field(min_length=1, max_length=63, pattern=r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
@@ -67,6 +168,7 @@ class DeploymentCreate(StrictSchema):
     labels: dict[str, str] = Field(default_factory=dict)
     requests: dict[str, str] = Field(default_factory=dict)
     limits: dict[str, str] = Field(default_factory=dict)
+    scheduling: Scheduling = Field(default_factory=Scheduling)
 
     @model_validator(mode="after")
     def validate_resources(self):
@@ -75,13 +177,22 @@ class DeploymentCreate(StrictSchema):
 
 
 class DeploymentUpdate(StrictSchema):
+    resource_version: str = Field(min_length=1, max_length=128)
     replicas: int | None = Field(default=None, ge=0, le=100)
     image: str | None = Field(default=None, min_length=1, max_length=1024)
     requests: dict[str, str] | None = None
     limits: dict[str, str] | None = None
+    scheduling: Scheduling | None = None
 
     @model_validator(mode="after")
     def validate_resources(self):
+        if "replicas" in self.model_fields_set and self.replicas is None:
+            raise ValueError("replicas cannot be null")
+        if "image" in self.model_fields_set and self.image is None:
+            raise ValueError("image cannot be null")
+        for field in ("requests", "limits"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
         if "requests" in self.model_fields_set or "limits" in self.model_fields_set:
             ResourceRequirements(requests=self.requests or {}, limits=self.limits or {})
         return self
@@ -121,6 +232,7 @@ class DeploymentContainerInfo(BaseModel):
 class PodTemplateInfo(BaseModel):
     labels: dict[str, str] = Field(default_factory=dict)
     containers: list[DeploymentContainerInfo] = Field(default_factory=list)
+    scheduling: Scheduling = Field(default_factory=Scheduling)
 
 
 class DeploymentMetadataInfo(BaseModel):
@@ -147,6 +259,7 @@ class DeploymentStatusInfo(BaseModel):
 
 class DeploymentInfo(BaseModel):
     metadata: DeploymentMetadataInfo
+    resource_version: str
     spec: DeploymentSpecInfo
     status: DeploymentStatusInfo
     replicas: int

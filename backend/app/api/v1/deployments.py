@@ -1,6 +1,7 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -12,7 +13,7 @@ from app.integrations.kubernetes.client import (
 )
 from app.schemas.common import ApiResponse
 from app.schemas.deployment import DeploymentCreate, DeploymentInfo, DeploymentList, DeploymentUpdate
-from app.services.audit import finish_audit, start_audit
+from app.services.audit import IdempotencyConflict, acquire_idempotent_audit, finish_audit
 from app.services.deployments import (
     create_deployment,
     delete_deployment,
@@ -40,43 +41,71 @@ def _read(operation):
         raise HTTPException(status_code=503, detail="Kubernetes client could not be initialized") from exc
 
 
-def _audited(db: Session, action: str, name: str, namespace: str, request_data: dict, operation):
+def _idempotent_write(db: Session, *, request_id: str, action: str, name: str, namespace: str, request_data: dict, operation):
     settings = get_settings()
-    audit = start_audit(
-        db,
-        action=action,
-        resource_name=name,
-        namespace=namespace,
-        operator=settings.dev_operator,
-        request_data=request_data,
-    )
+    try:
+        audit, acquired = acquire_idempotent_audit(
+            db,
+            request_id=request_id,
+            action=action,
+            resource_name=name,
+            namespace=namespace,
+            operator=settings.dev_operator,
+            request_data=request_data,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Unable to persist operation audit") from exc
+
+    if not acquired:
+        if audit.status == "SUCCESS" and audit.result_data is not None:
+            return audit.result_data
+        state = "still in progress" if audit.status == "PENDING" else "has an uncertain or failed outcome"
+        raise HTTPException(status_code=409, detail=f"request_id {state}; reconcile the operation before submitting a new request")
+
     try:
         result = operation()
     except Exception as exc:
         if isinstance(exc, KubernetesClientUnavailable):
             error_type = "Unavailable"
         elif isinstance(exc, KubernetesRequestError):
-            error_type = {403: "Forbidden", 404: "NotFound", 409: "Conflict"}.get(exc.status_code, "KubernetesError")
+            error_type = "OutcomeUnknown" if exc.outcome_unknown else {403: "Forbidden", 404: "NotFound", 409: "Conflict"}.get(exc.status_code, "KubernetesError")
         else:
-            error_type = "OperationError"
-        finish_audit(db, audit, status="FAILED", error_type=error_type, error_message="Kubernetes operation failed")
+            error_type = "OutcomeUnknown"
+        audit_status = "UNKNOWN" if not isinstance(exc, KubernetesRequestError) or exc.outcome_unknown else "FAILED"
+        error_message = "Kubernetes operation outcome is unknown" if audit_status == "UNKNOWN" else "Kubernetes operation failed"
+        try:
+            finish_audit(db, audit, status=audit_status, error_type=error_type, error_message=error_message, strict=True)
+        except SQLAlchemyError as db_exc:
+            raise HTTPException(status_code=503, detail="Operation outcome requires reconciliation") from db_exc
         logger.warning("Deployment operation failed: action=%s error=%s", action, error_type)
         if isinstance(exc, KubernetesRequestError):
-            raise HTTPException(status_code=_status_code(exc), detail="Kubernetes API request failed") from exc
+            raise HTTPException(status_code=_status_code(exc), detail="Kubernetes API request failed; inspect audit status before retrying") from exc
         if isinstance(exc, KubernetesClientUnavailable):
             raise HTTPException(status_code=503, detail="Kubernetes client could not be initialized") from exc
         raise
-    finish_audit(db, audit, status="SUCCESS")
-    return result
+
+    result_data = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    try:
+        finish_audit(db, audit, status="SUCCESS", result_data=result_data, strict=True)
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Operation may have succeeded; reconcile audit before retrying") from exc
+    return result_data
 
 
 @router.post("", response_model=ApiResponse[DeploymentInfo], status_code=201)
-def create(data: DeploymentCreate, db: Session = Depends(get_db)):
+def create(
+    data: DeploymentCreate,
+    request_id: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+):
     namespace = getattr(get_settings(), "workload_namespace", "kubepilot")
     if data.namespace != namespace:
         raise HTTPException(status_code=403, detail="Writes are restricted to the configured workload namespace")
-    return ApiResponse(data=_audited(
-        db, "CREATE", data.name, namespace, data.model_dump(), lambda: create_deployment(data)
+    return ApiResponse(data=_idempotent_write(
+        db, request_id=request_id, action="CREATE", name=data.name, namespace=namespace,
+        request_data=data.model_dump(), operation=lambda: create_deployment(data),
     ))
 
 
@@ -98,19 +127,34 @@ def get_one(namespace: str, name: str, api=Depends(get_kubernetes_apps_api)):
 
 
 @router.patch("/{namespace}/{name}", response_model=ApiResponse[DeploymentInfo])
-def patch(namespace: str, name: str, data: DeploymentUpdate, db: Session = Depends(get_db)):
+def patch(
+    namespace: str,
+    name: str,
+    data: DeploymentUpdate,
+    request_id: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+):
     _write_namespace(namespace)
-    return ApiResponse(data=_audited(
-        db, "UPDATE", name, namespace, data.model_dump(exclude_unset=True),
-        lambda: update_deployment(name, namespace, data),
+    request_data = data.model_dump(exclude_unset=True)
+    return ApiResponse(data=_idempotent_write(
+        db, request_id=request_id, action="UPDATE", name=name, namespace=namespace,
+        request_data=request_data, operation=lambda: update_deployment(name, namespace, data),
     ))
 
 
 @router.delete("/{namespace}/{name}", response_model=ApiResponse[dict], status_code=200)
-def remove(namespace: str, name: str, db: Session = Depends(get_db)):
+def remove(
+    namespace: str,
+    name: str,
+    request_id: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+):
     _write_namespace(namespace)
-    _audited(db, "DELETE", name, namespace, {}, lambda: delete_deployment(name, namespace))
-    return ApiResponse(data={"deleted": True})
+    result = _idempotent_write(
+        db, request_id=request_id, action="DELETE", name=name, namespace=namespace,
+        request_data={}, operation=lambda: {"deleted": True} if delete_deployment(name, namespace) is None else {"deleted": True},
+    )
+    return ApiResponse(data=result)
 
 
 def _write_namespace(namespace: str) -> None:

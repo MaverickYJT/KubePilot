@@ -6,7 +6,7 @@ from app.integrations.kubernetes.client import (
 )
 from app.schemas.cluster import ClusterInfo
 from app.schemas.common import Page
-from app.schemas.node import NodeInfo
+from app.schemas.node import NodeInfo, NodeTaintsInfo
 from app.schemas.pod import ContainerInfo, PodInfo
 
 
@@ -22,6 +22,24 @@ def get_cluster_info(api=None) -> ClusterInfo:
             any(condition.type == "Ready" and condition.status == "True" for condition in (node.status.conditions or []))
             for node in nodes
         ),
+    )
+
+
+def get_node_taints(name: str, api=None) -> NodeTaintsInfo:
+    api = api if api is not None else get_kubernetes_api()
+    node = call_kubernetes_api(api.read_node, name=name)
+    taints = getattr(node.spec, "taints", None) or []
+    return NodeTaintsInfo(
+        name=node.metadata.name,
+        taints=[
+            {
+                "key": taint.key,
+                "value": taint.value,
+                "effect": taint.effect,
+                "time_added": taint.time_added,
+            }
+            for taint in taints
+        ],
     )
 
 

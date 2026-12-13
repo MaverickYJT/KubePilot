@@ -50,7 +50,7 @@ def _deployment(name="web", namespace="kubepilot"):
     container = SimpleNamespace(name="web", image="nginx:1", ports=[], resources=SimpleNamespace(requests={}, limits={}))
     template = SimpleNamespace(metadata=SimpleNamespace(labels={"app": name}), spec=SimpleNamespace(containers=[container]))
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name, namespace=namespace, uid="uid-1", creation_timestamp=datetime(2026, 1, 1), labels={"app": name}),
+        metadata=SimpleNamespace(name=name, namespace=namespace, uid="uid-1", creation_timestamp=datetime(2026, 1, 1), labels={"app": name}, resource_version="42"),
         spec=SimpleNamespace(replicas=2, selector=SimpleNamespace(match_labels={"app": name}), template=template),
         status=SimpleNamespace(replicas=2, ready_replicas=1, available_replicas=1, updated_replicas=2, conditions=[]),
     )
@@ -73,11 +73,35 @@ def test_deployment_schema_validates_quantities_and_replica_limit():
 
 
 def test_update_schema_only_allows_replica_image_and_quantities():
-    update = DeploymentUpdate.model_validate({"image": "new:tag"})
-    assert update.model_dump(exclude_unset=True) == {"image": "new:tag"}
+    update = DeploymentUpdate.model_validate({"resource_version": "42", "image": "new:tag"})
+    assert update.model_dump(exclude_unset=True) == {"resource_version": "42", "image": "new:tag"}
     for payload in ({"container_name": "other"}, {"port": 9090}, {"labels": {"team": "x"}}):
         with pytest.raises(ValueError):
-            DeploymentUpdate.model_validate(payload)
+            DeploymentUpdate.model_validate({"resource_version": "42", **payload})
+
+
+def test_update_schema_rejects_null_replicas_and_image():
+    for payload in ({"replicas": None}, {"image": None}, {"requests": None}, {"limits": None}):
+        with pytest.raises(ValueError):
+            DeploymentUpdate.model_validate({"resource_version": "42", **payload})
+
+
+def test_patch_api_rejects_null_non_clearable_fields_before_audit(client, db_session):
+    for payload in ({"replicas": None}, {"image": None}, {"requests": None}, {"limits": None}):
+        response = client.patch(
+            "/api/v1/deployments/kubepilot/web",
+            headers={"Idempotency-Key": f"null-{len(payload)}-{next(iter(payload))}"},
+            json={"resource_version": "42", **payload},
+        )
+        assert response.status_code == 422
+    assert db_session.query(OperationAudit).count() == 0
+
+
+def test_update_schema_preserves_unset_replicas_and_image():
+    update = DeploymentUpdate.model_validate({"resource_version": "42", "scheduling": {}})
+    assert update.model_fields_set == {"resource_version", "scheduling"}
+    assert update.replicas is None
+    assert update.image is None
 
 
 def test_update_deployment_preserves_fields_not_in_update():
@@ -86,9 +110,12 @@ def test_update_deployment_preserves_fields_not_in_update():
     app_api.read_namespaced_deployment.return_value = current
     app_api.patch_namespaced_deployment.return_value = current
 
-    result = update_deployment("web", "kubepilot", DeploymentUpdate(image="new:tag"), app_api)
+    result = update_deployment("web", "kubepilot", DeploymentUpdate(resource_version="42", image="new:tag"), app_api)
 
-    assert result.spec.pod_template.containers[0].image == "new:tag"
+    assert result.spec.pod_template.containers[0].image == "nginx:1"
+    patch = app_api.patch_namespaced_deployment.call_args.kwargs["body"]
+    assert patch["metadata"]["resourceVersion"] == "42"
+    assert patch["spec"] == {"template": {"spec": {"containers": [{"name": "web", "image": "new:tag"}]}}}
     assert current.spec.replicas == 2
     assert current.metadata.labels == {"app": "web"}
     assert current.spec.selector.match_labels == {"app": "web"}
@@ -116,7 +143,7 @@ def test_create_api_audits_success(client, db_session, monkeypatch):
     api.create_namespaced_deployment.return_value = _deployment()
     monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
 
-    response = client.post("/api/v1/deployments", json={"name": "web", "namespace": "kubepilot", "container_name": "web", "image": "nginx:1", "replicas": 2})
+    response = client.post("/api/v1/deployments", headers={"Idempotency-Key": "create-web-1"}, json={"name": "web", "namespace": "kubepilot", "container_name": "web", "image": "nginx:1", "replicas": 2})
 
     assert response.status_code == 201
     assert response.json()["data"]["metadata"]["name"] == "web"
@@ -127,7 +154,7 @@ def test_create_api_audits_success(client, db_session, monkeypatch):
 
 
 def test_create_rejects_foreign_namespace_before_audit(client, db_session):
-    response = client.post("/api/v1/deployments", json={"name": "web", "namespace": "other", "container_name": "web", "image": "nginx:1"})
+    response = client.post("/api/v1/deployments", headers={"Idempotency-Key": "create-web-other"}, json={"name": "web", "namespace": "other", "container_name": "web", "image": "nginx:1"})
     assert response.status_code == 403
     assert db_session.query(OperationAudit).count() == 0
 
@@ -139,7 +166,7 @@ def test_failed_write_is_audited_and_response_is_sanitized(client, db_session, m
     api.create_namespaced_deployment.side_effect = KubernetesRequestError(503)
     monkeypatch.setattr("app.services.deployments.get_kubernetes_apps_api", lambda: api)
 
-    response = client.post("/api/v1/deployments", json={"name": "web", "namespace": "kubepilot", "container_name": "web", "image": "nginx:1"})
+    response = client.post("/api/v1/deployments", headers={"Idempotency-Key": "create-web-fail"}, json={"name": "web", "namespace": "kubepilot", "container_name": "web", "image": "nginx:1"})
 
     assert response.status_code == 503
     assert "secret" not in response.text

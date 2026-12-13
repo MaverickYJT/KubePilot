@@ -69,7 +69,7 @@ python -m alembic -c backend/alembic.ini upgrade head
 uvicorn app.main:app --app-dir backend --reload
 ```
 
-从根目录运行可让设置从根目录 `.env` 读取。后端默认监听 `0.0.0.0:8000`，API 前缀为 `/api/v1`。当前 `0001_initial` 是空基线；`0002_operation_audits` 和 `0003_audit_error_metadata` 创建审计表及错误元数据。数据库升级需运行上述 `upgrade head` 命令。
+从根目录运行可让设置从根目录 `.env` 读取。后端默认监听 `0.0.0.0:8000`，API 前缀为 `/api/v1`。`0001_initial` 是空基线；`0002_operation_audits`、`0003_audit_error_metadata` 创建审计数据结构，`0004_deployment_write_idempotency` 增加写请求幂等字段和唯一约束。数据库升级需运行上述 `upgrade head` 命令。
 
 若本地已有可访问集群，可通过进程环境设置 `KUBECONFIG`（文件路径）和可选的 `K8S_CONTEXT`。未指定时后端按实现先尝试 in-cluster 配置，再回退 kubeconfig。请不要把 kubeconfig 放到前端目录或通过浏览器暴露。
 
@@ -128,6 +128,7 @@ curl -i http://localhost:8000/api/v1/health/ready
 ```bash
 curl -i http://localhost:8000/api/v1/kubernetes/cluster
 curl -i http://localhost:8000/api/v1/kubernetes/nodes
+curl -i http://localhost:8000/api/v1/nodes/worker-1/taints
 curl -i 'http://localhost:8000/api/v1/kubernetes/pods?namespace=default&phase=Running&limit=20'
 curl -i 'http://localhost:8000/api/v1/deployments?namespace=kubepilot'
 curl -i http://localhost:8000/api/v1/deployments/kubepilot/example
@@ -135,11 +136,22 @@ curl -i 'http://localhost:8000/api/v1/audits?page=1&page_size=20'
 curl -i http://localhost:8000/api/v1/audits/1
 ```
 
-Deployment 写 API 为 `POST /api/v1/deployments`、`PATCH /api/v1/deployments/{namespace}/{name}` 和 `DELETE /api/v1/deployments/{namespace}/{name}`；写入只能在 `WORKLOAD_NAMESPACE`（默认 `kubepilot`）。创建请求需包含 `name`、`namespace`、`container_name`、`image`，可带 replicas、`container_port`、labels 和 CPU/内存 requests/limits。跨 namespace Deployment/Pod 等只读查询需要相应的集群范围 RBAC，写入权限仍限目标 namespace。
+Deployment 写 API 为 `POST /api/v1/deployments`、`PATCH /api/v1/deployments/{namespace}/{name}` 和 `DELETE /api/v1/deployments/{namespace}/{name}`；写入只能在 `WORKLOAD_NAMESPACE`（默认 `kubepilot`），每次请求都必须带唯一 `Idempotency-Key`。客户端对一次逻辑操作的网络重试必须复用同一 key；不同操作使用新 key。创建请求需包含 `name`、`namespace`、`container_name`、`image`，可带 replicas、`container_port`、labels、CPU/内存 requests/limits 和 `scheduling`。调度配置包含 node_selector、required/preferred node_affinity、tolerations，字段约束及 PATCH 清除规则见[架构说明](architecture.md#deployment-调度约束语义)。
+
+PATCH 先 GET 详情并复制返回的 `resource_version`；只放入用户实际修改的字段。若 resourceVersion 过期，服务返回 409，客户端不自动重试或覆盖，应重新加载详情并由用户确认。示例需替换为 GET 响应中的最新版本：
+
+```bash
+curl -i -X PATCH http://localhost:8000/api/v1/deployments/kubepilot/example \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 8bc4e7e2-b705-46c6-9b99-72892034f5af' \
+  -d '{"resource_version":"GET响应的版本值","scheduling":{"node_selector":{"kubepilot.io/workload":"batch"},"tolerations":[{"key":"dedicated","operator":"Equal","value":"batch","effect":"NoSchedule"}]}}'
+```
+
+PATCH 中不传 `scheduling` 表示不修改调度配置；要显式清除时传对应空值，例如 `{"scheduling":{"node_selector":{}}}`、`{"scheduling":{"tolerations":[]}}` 或 `{"scheduling":null}` 清除全部三类调度约束。`replicas`、`image`、`requests`、`limits` 显式 null 会返回 HTTP 422。读取 `GET /api/v1/deployments/{namespace}/{name}` 可查看调度字段和 `resource_version`。跨 namespace Deployment/Pod 等只读查询需要相应的集群范围 RBAC，写入权限仍限目标 namespace。
 
 成功响应以 `data` 为主要内容：存活检查返回 `status: ok`；就绪检查返回 PostgreSQL 和 Redis 的逐项状态；集群摘要包含 context、服务端版本和节点计数；节点列表返回 Ready 状态与资源 capacity/allocatable；Pod 响应包含 items、分页 token 和容器状态。审计列表可使用 `resource_type`、`resource_name`、`operation`、`status`、`start_time`、`end_time`、`page`、`page_size` 过滤/分页。若数据库或 Redis 不可达，就绪检查返回 HTTP 503；若 Kubernetes 凭据、权限或集群连接不可用，Kubernetes API 会返回错误。当前无可访问集群时，不要把相应失败解释为 API 自动化测试失败。
 
-Deployment 写操作会先提交 `PENDING` 审计，再调用 Kubernetes，最后尝试提交 `SUCCESS` 或 `FAILED`。Kubernetes API 与数据库之间没有分布式事务；若最后的审计状态提交失败，数据面操作结果可能已生效而审计仍为 `PENDING`。需结合该条审计请求、集群中 Deployment 的当前状态和后端日志人工核对；确认结果后通过受控的数据库维护流程修正审计状态。不要把 PENDING 等同失败或自动重放。`DEV_OPERATOR`（默认 `local-dev`）只是标签，不是认证。
+写请求的幂等流程：服务先以数据库唯一约束提交 `PENDING` 和请求指纹，再调用 Kubernetes。相同 key、相同操作者/资源/操作/请求内容的 SUCCESS 重试返回已保存结果，不再调用 Kubernetes；相同 key 的内容不同返回 409；PENDING、FAILED、UNKNOWN 均拒绝重放。网络错误可能发生在 Kubernetes 提交之后，因此标记 UNKNOWN；完成状态数据库提交失败时仍可能留在 PENDING。此时对同一 key 重试只返回 409，不会重放；根据审计与当前集群状态人工核验。该机制不能构成 Kubernetes 与数据库的 exactly-once 分布式事务。`DEV_OPERATOR`（默认 `local-dev`）只是标签，不是认证。
 
 Phase 2.1 真实验证记录：当前 `kind-kubepilot` API Server 为 Kubernetes v1.37.0；RBAC 清单已应用，专用 TokenRequest kubeconfig 已生成于用户私有目录。11 项 `kubectl auth can-i` 验证均符合设计，Deployment 生命周期/失败审计通过真实 kind 集成测试。实际结果、命令和限制见 [Phase 2.1 交付报告](phase-2.1-delivery-report.md)。
 
@@ -151,7 +163,24 @@ Phase 2.1 真实验证记录：当前 `kind-kubepilot` API Server 为 Kubernetes
 python -m pytest
 ```
 
-`tests/test_api.py` 覆盖健康/就绪检查、集群摘要、节点字段和 Labels（含空 Labels）、Pod 筛选和分页、请求限制，以及错误响应不泄露底层敏感详情。`tests/test_kubernetes_provider.py` 使用 Mock 验证客户端初始化、复用、显式刷新、配置变化、失败状态、并发初始化和连接失败后的刷新重试。Deployment/audit 测试覆盖 schema、命名空间写保护、Kubernetes 错误映射、审计生命周期和筛选，并模拟最终状态提交失败；Kubernetes API 和部分依赖通过 Mock 替代。这些测试不需要真实集群，也不构成真实 kind RBAC/Deployment 集成验证。前端 `package.json` 当前定义 `dev`、`build`、`preview`，没有单独的前端自动测试脚本。
+`tests/test_scheduling.py` 覆盖调度 Schema/operator/value 校验、DTO 与 Kubernetes 原生调度对象的双向转换、创建默认值、PATCH 未设置字段保留/显式空值清除、调度请求审计，以及新增 Node taints 只读 API（Mock）。单独运行：
+
+```bash
+python -m pytest -q tests/test_scheduling.py
+```
+
+`tests/test_api.py` 覆盖健康/就绪检查、集群摘要、节点字段和 Labels（含空 Labels）、Pod 筛选和分页、请求限制，以及错误响应不泄露底层敏感详情。`tests/test_kubernetes_provider.py` 使用 Mock 验证客户端初始化、复用、显式刷新、配置变化、失败状态、并发初始化和连接失败后的刷新重试。Deployment/audit 测试覆盖 schema、命名空间写保护、Kubernetes 错误映射、审计生命周期和筛选，并模拟最终状态提交失败；Kubernetes API 和部分依赖通过 Mock 替代。这些测试不需要真实集群，也不构成真实 kind RBAC/Deployment 集成验证。前端 `package.json` 当前定义 `dev`、`build`、`preview`，没有单独的前端自动测试脚本。`tests/test_kind_integration.py` 是已有的可选真实 kind CRUD 集成测试，受 `KUBEPILOT_KIND_INTEGRATION=1` 控制。Phase 2.2 的调度专用集成用例在 `tests/test_scheduling_kind_integration.py`，独立使用 `KUBEPILOT_KIND_SCHEDULING_INTEGRATION=1` 启用；需预先启动 kind、生成受限 kubeconfig、准备已迁移的本地数据库并确保 `registry.k8s.io/pause:3.10` 可拉取，然后在仓库根目录运行：
+
+```bash
+KUBEPILOT_KIND_SCHEDULING_INTEGRATION=1 \\
+KUBECONFIG="$HOME/.kube/kubepilot-api.conf" \\
+K8S_CONTEXT=kubepilot-api \\
+WORKLOAD_NAMESPACE=kubepilot \\
+DEV_OPERATOR=local-dev \\
+python -m pytest -q -s tests/test_scheduling_kind_integration.py
+```
+
+该用例使用 `kp-phase22-*` 名称创建四种 Deployment（Node Selector、Required Affinity、Preferred Affinity、Toleration），检查 Node Labels/Taints、Kubernetes 实际保存的 Pod Template、调度 PATCH 不覆盖原有约束、Pod 分配的 Node 和审计记录；完成后删除本次创建的 Deployment 并等待关联 Pod 清理。Preferred affinity 是软偏好，不断言必须落到偏好节点。若集群资源紧张或镜像不可拉取，Pod 调度检查可能失败；失败时报告真实原因，不能将 API 创建成功等同 Pod 已调度。该验证仅针对当前 kind 集群，不代表真实物理硬件或 GPU 行为。Phase 2.1 CRUD 集成用例可单独用 `KUBEPILOT_KIND_INTEGRATION=1` 执行。Phase 2.2 测试结果以实际运行输出为准。
 
 ## kind 集群创建、验证、删除
 

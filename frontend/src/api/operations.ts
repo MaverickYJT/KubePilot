@@ -1,4 +1,4 @@
-import type { ApiEnvelope, AuditPage, AuditRecord, DeploymentCreatePayload, DeploymentRecord, DeploymentUpdatePayload } from '../types/api'
+import type { ApiEnvelope, AuditPage, AuditRecord, DeploymentCreatePayload, DeploymentRecord, DeploymentUpdatePayload, NodeTaintsInfo } from '../types/api'
 import { http, unwrap } from './http'
 
 export async function fetchDeployments(filters: { namespace?: string; name?: string; label_selector?: string } = {}): Promise<DeploymentRecord[]> {
@@ -12,23 +12,30 @@ export async function fetchDeployments(filters: { namespace?: string; name?: str
 
 const deploymentPath = (namespace: string, name: string) => `/deployments/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`
 
+export async function fetchNodeTaints(name: string): Promise<NodeTaintsInfo> {
+  const { data } = await http.get<ApiEnvelope<NodeTaintsInfo>>(`/nodes/${encodeURIComponent(name)}/taints`)
+  return unwrap(data)
+}
+
 export async function fetchDeployment(name: string, namespace: string): Promise<DeploymentRecord> {
   const { data } = await http.get<ApiEnvelope<DeploymentRecord>>(deploymentPath(namespace, name))
   return unwrap(data)
 }
 
-export async function createDeployment(payload: DeploymentCreatePayload): Promise<DeploymentRecord> {
-  const { data } = await http.post<ApiEnvelope<DeploymentRecord>>('/deployments', payload)
+const newRequestId = (): string => globalThis.crypto.randomUUID()
+
+export async function createDeployment(payload: DeploymentCreatePayload, requestId?: string): Promise<DeploymentRecord> {
+  const { data } = await http.post<ApiEnvelope<DeploymentRecord>>('/deployments', payload, { headers: { 'Idempotency-Key': requestId || newRequestId() } })
   return unwrap(data)
 }
 
-export async function updateDeployment(name: string, namespace: string, payload: DeploymentUpdatePayload): Promise<DeploymentRecord> {
-  const { data } = await http.patch<ApiEnvelope<DeploymentRecord>>(deploymentPath(namespace, name), payload)
+export async function updateDeployment(name: string, namespace: string, payload: DeploymentUpdatePayload, requestId?: string): Promise<DeploymentRecord> {
+  const { data } = await http.patch<ApiEnvelope<DeploymentRecord>>(deploymentPath(namespace, name), payload, { headers: { 'Idempotency-Key': requestId || newRequestId() } })
   return unwrap(data)
 }
 
-export async function deleteDeployment(name: string, namespace: string): Promise<void> {
-  const { data } = await http.delete<ApiEnvelope<{ deleted: boolean }>>(deploymentPath(namespace, name))
+export async function deleteDeployment(name: string, namespace: string, requestId?: string): Promise<void> {
+  const { data } = await http.delete<ApiEnvelope<{ deleted: boolean }>>(deploymentPath(namespace, name), { headers: { 'Idempotency-Key': requestId || newRequestId() } })
   unwrap(data)
 }
 
