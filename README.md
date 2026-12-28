@@ -15,6 +15,7 @@ Kubepilot 是一个用于查看 Kubernetes 集群状态并管理指定命名空�
 - 审计 API：`GET /api/v1/audits` 分页/过滤查询，`GET /api/v1/audits/{audit_id}` 查询详情。
 - Vue 控制台包含总览、节点、Pod、Deployment 和操作审计页面，数据经后端 API 获取。
 - PostgreSQL、Redis 的本地 Docker Compose 配置；kind 三节点（控制面 + 两个 worker）创建/删除脚本；用于 Linux 主机 FastAPI 进程的 Kubernetes ServiceAccount、RBAC YAML 和 kubeconfig 配置脚本。
+- Phase 3.0.1-B 在 `monitoring` Namespace 通过 Helm 部署 Prometheus、Prometheus Operator 和 kube-state-metrics；Grafana、Alertmanager、Node Exporter 及其他未用控制面 targets 关闭。Prometheus ClusterIP + 10 GiB PVC、7 天保留，cAdvisor 以每 Node 独立 CA/DNS SAN 和 TLS 校验采集。部署和查询细节见 [Prometheus 监控部署](docs/development.md#prometheus-监控基础设施)。
 
 ## 限制与非目标
 
@@ -88,4 +89,4 @@ python -m pytest
 ## 文档
 
 - [架构说明](docs/architecture.md)：组件边界、请求路径、API 和当前实现范围。
-- [本地开发](docs/development.md)：环境准备、配置、启动/停止、测试和 kind 集成验证步骤。
+- [本地开发](docs/development.md)：环境准备、配置、启动/停止、测试、kind 集成验证和 Prometheus 部署步骤。

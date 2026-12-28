@@ -1,0 +1,42 @@
+- job_name: kubelet-cadvisor
+  scheme: https
+  metrics_path: /metrics/cadvisor
+  scrape_interval: 30s
+  bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  honor_labels: true
+  tls_config:
+    insecure_skip_verify: false
+    ca_file: /etc/prometheus/secrets/kubelet-cadvisor-tls/control-plane-ca.crt
+    server_name: kubepilot-control-plane
+  static_configs:
+    - targets: ["172.19.0.9:10250"]
+      labels:
+        node: kubepilot-control-plane
+- job_name: kubelet-cadvisor-worker
+  scheme: https
+  metrics_path: /metrics/cadvisor
+  scrape_interval: 30s
+  bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  honor_labels: true
+  tls_config:
+    insecure_skip_verify: false
+    ca_file: /etc/prometheus/secrets/kubelet-cadvisor-tls/worker-ca.crt
+    server_name: kubepilot-worker
+  static_configs:
+    - targets: ["172.19.0.4:10250"]
+      labels:
+        node: kubepilot-worker
+- job_name: kubelet-cadvisor-worker2
+  scheme: https
+  metrics_path: /metrics/cadvisor
+  scrape_interval: 30s
+  bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  honor_labels: true
+  tls_config:
+    insecure_skip_verify: false
+    ca_file: /etc/prometheus/secrets/kubelet-cadvisor-tls/worker2-ca.crt
+    server_name: kubepilot-worker2
+  static_configs:
+    - targets: ["172.19.0.3:10250"]
+      labels:
+        node: kubepilot-worker2

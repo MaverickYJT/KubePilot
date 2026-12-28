@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     api_v1_prefix: str = "/api/v1"
     log_level: str = "INFO"
+    prometheus_base_url: str = "http://prometheus-operated.monitoring.svc:9090"
+    prometheus_connect_timeout: float = 2.0
+    prometheus_read_timeout: float = 8.0
 
     @property
     def sqlalchemy_database_url(self) -> str:

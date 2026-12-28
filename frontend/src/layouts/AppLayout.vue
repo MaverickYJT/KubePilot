@@ -26,6 +26,10 @@ onMounted(() => store.loadOverview())
         <RouterLink to="/nodes" class="nav-link"><span class="nav-icon">▦</span><span>节点</span><span class="nav-count">{{ store.nodes.length || '—' }}</span></RouterLink>
         <RouterLink to="/pods" class="nav-link"><span class="nav-icon">⠿</span><span>Pods</span></RouterLink>
         <RouterLink to="/deployments" class="nav-link"><span class="nav-icon">▤</span><span>部署管理</span></RouterLink>
+        <RouterLink to="/monitoring" class="nav-link"><span class="nav-icon">⌁</span><span>监控概览</span></RouterLink>
+        <RouterLink to="/monitoring/nodes" class="nav-link"><span class="nav-icon">◌</span><span>节点监控</span></RouterLink>
+        <RouterLink to="/monitoring/pods" class="nav-link"><span class="nav-icon">⌘</span><span>Pod 监控</span></RouterLink>
+        <RouterLink to="/monitoring/deployments" class="nav-link"><span class="nav-icon">▥</span><span>Deployment 监控</span></RouterLink>
         <RouterLink to="/audits" class="nav-link"><span class="nav-icon">↳</span><span>操作审计</span></RouterLink>
       </nav>
       <div class="sidebar-bottom">

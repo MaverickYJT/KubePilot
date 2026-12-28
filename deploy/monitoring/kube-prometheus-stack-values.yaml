@@ -1,0 +1,177 @@
+global:
+  rbac:
+    create: false
+
+# Prometheus Operator is retained to manage the Prometheus CR and its scrape configuration.
+prometheusOperator:
+  enabled: true
+  namespaces:
+    releaseNamespace: true
+    additional: []
+  prometheusInstanceNamespaces:
+    - monitoring
+  prometheusConfigReloader:
+    image:
+      registry: quay.io
+      repository: prometheus-operator/prometheus-config-reloader
+      tag: v0.83.0
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+  image:
+    registry: quay.io
+    repository: prometheus-operator/prometheus-operator
+    tag: v0.83.0
+    pullPolicy: IfNotPresent
+  serviceAccount:
+    create: true
+    name: kube-prometheus-operator
+    automountServiceAccountToken: true
+  service:
+    type: ClusterIP
+  serviceMonitor:
+    selfMonitor: false
+  kubeletService:
+    enabled: false
+  kubeletEndpointsEnabled: false
+  kubeletEndpointSliceEnabled: false
+  admissionWebhooks:
+    enabled: false
+  tls:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+prometheus:
+  enabled: true
+  serviceAccount:
+    create: true
+    name: prometheus
+    automountServiceAccountToken: true
+  service:
+    enabled: true
+    type: ClusterIP
+    nodePort: null
+  serviceMonitor:
+    selfMonitor: false
+  prometheusSpec:
+    replicas: 1
+    retention: 7d
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+    serviceMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelector: {}
+    serviceMonitorNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    podMonitorSelector: {}
+    podMonitorNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    ruleSelector: {}
+    ruleNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    secrets:
+      - kubelet-cadvisor-tls
+    additionalScrapeConfigsSecret:
+      enabled: true
+      name: kubelet-cadvisor-scrape
+      key: additional-scrape-configs.yaml
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: standard
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 10Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: 2
+        memory: 4Gi
+
+kubeStateMetrics:
+  enabled: true
+
+kube-state-metrics:
+  image:
+    registry: docker.io
+    repository: bitnamilegacy/kube-state-metrics
+    tag: 2.16.0
+    pullPolicy: IfNotPresent
+  serviceAccount:
+    create: true
+    name: kube-state-metrics
+    automountServiceAccountToken: true
+  rbac:
+    create: false
+    useClusterRole: false
+  collectors:
+    - nodes
+    - pods
+    - deployments
+  releaseLabel: true
+  prometheus:
+    monitor:
+      enabled: true
+      namespace: monitoring
+      additionalLabels:
+        release: kube-prometheus-stack
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+kubelet:
+  enabled: false
+
+grafana:
+  enabled: false
+
+alertmanager:
+  enabled: false
+
+defaultRules:
+  create: false
+
+nodeExporter:
+  enabled: false
+
+windowsMonitoring:
+  enabled: false
+
+coreDns:
+  enabled: false
+
+kubeApiServer:
+  enabled: false
+
+kubeControllerManager:
+  enabled: false
+
+kubeScheduler:
+  enabled: false
+
+kubeProxy:
+  enabled: false
+
+kubeEtcd:
+  enabled: false

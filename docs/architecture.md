@@ -75,6 +75,24 @@ SQLAlchemy engine 与 Redis 客户端按环境配置连接依赖。健康检查�
 
 当前 kind v1.37.0 已真实验证节点 Labels/Taints 查询、带 Node Selector/Required Affinity/Preferred Affinity/Toleration 的 Deployment 创建、调度 PATCH 的字段保留、Pod Template 状态回读和 Pod 实际 Node 分配。验证由 `tests/test_scheduling_kind_integration.py` 触发，使用 `kp-phase22-*` 测试资源并清理。详细运行命令和实际 pytest 输出摘要应记录在 `docs/phase-2.2-delivery-report.md`。这只证明本地 kind 场景，不代表真实硬件或 GPU 验证。
 
+## Prometheus 监控基础设施
+
+Phase 3.0.1-B 在独立 `monitoring` Namespace 通过 Helm release `kube-prometheus-stack` 部署 Prometheus Operator、Prometheus 和 kube-state-metrics。架构为：
+
+```text
+kube-state-metrics ── ServiceMonitor ──┐
+                                       ├── Prometheus Operator 管理的 Prometheus ── 10 GiB PVC (7d retention)
+kubelet/cAdvisor × 3 ── HTTPS + per-node CA/DNS SAN ──┘
+```
+
+Prometheus 暴露为 ClusterIP，不使用 NodePort；Grafana、Alertmanager、Node Exporter、CoreDNS、API Server、Controller Manager、Scheduler、kube-proxy、etcd 抓取和默认规则关闭。保留 Operator 是为了通过 Prometheus CRD 管理 Prometheus 与 ServiceMonitor，保留 kube-state-metrics 用于 Node、Pod 和 Deployment 状态指标。Node Exporter 暂不部署：本阶段要求的容器 CPU/Memory 来自 kubelet/cAdvisor，而非主机级 exporter。
+
+固定版本：kube-prometheus-stack Chart `75.15.1`（Operator `v0.83.0`）、Prometheus `v3.5.0`、kube-state-metrics `2.16.0`。Chart values 位于 `deploy/monitoring/kube-prometheus-stack-values.yaml`；采集配置位于 `deploy/monitoring/cadvisor-scrape.yaml`。由于该集群访问 `registry.k8s.io` 后端超时，kube-state-metrics 镜像用 Bitnami legacy 镜像 `docker.io/bitnamilegacy/kube-state-metrics:2.16.0`，仍为上游版本 2.16.0；kind 集群安装时需预加载该镜像。CA 文件由运维通过安全途径提供，作为 `monitoring/kubelet-cadvisor-tls` Secret，不提交到 Git；短期 Kubernetes ServiceAccount token 由 API Server 投射，Prometheus 定期轮换读取 token 文件，不在 Helm values 或仓库存放 Token。
+
+默认 kubelet ServiceMonitor 已关闭，Operator kubelet endpoint/service discovery 也关闭；唯一 cAdvisor 抓取配置是三条显式 HTTPS job。每个 job 绑定一节点地址、DNS SAN、独立 CA 和 `server_name`，`insecure_skip_verify: false`。如此避免默认 kubelet ServiceMonitor 与自定义配置重复采集。正式 RBAC 收敛在 `deploy/monitoring/rbac.yaml`：Prometheus 仅 `get nodes/metrics` 和在 `monitoring` 内发现 Pods/Services/Endpoints/EndpointSlices；kube-state-metrics 只对 Nodes、Pods、Deployments 执行集群范围 `list/watch`；Operator 集群级权限只读 Namespaces、Nodes 和 StorageClasses，其余工作负载/监控 CRD 权限限制在 `monitoring` Namespace。此部署不改现有 Kubepilot RBAC。
+
+验证通过：Prometheus、Operator、kube-state-metrics Pod 均 Ready；Prometheus PVC 为 `Bound`，StorageClass `standard`（local-path）；Targets 中 3 个 kubelet/cAdvisor 和 kube-state-metrics 均 `UP`；CPU/Memory 容器指标和 Node/Pod/Deployment 指标可查询，Node 通过 `node` label 区分。删除并重建 Prometheus Pod 后，Prometheus 从 PVC WAL 重放，既有容器 Memory 查询仍返回历史 series。数据保留 7 天，PVC 容量 10 GiB；local-path 是 kind 单节点本地持久化，不提供跨节点高可用或备份。
+
 ## 部署现状与边界
 
 仓库包含 PostgreSQL/Redis Compose、本地运行的后端与前端、kind 集群配置及创建/删除脚本，以及本地 Linux FastAPI 用的凭据脚本和 RBAC YAML。第一阶段已验证后端进程连接真实 kind 集群并读取 Cluster、Node、Pod；该历史验证不是 Phase 2.1 的 Deployment/RBAC 验证，也不是将应用部署到 kind。当前没有应用容器构建、Kubepilot 自身 Kubernetes Deployment/Service/Ingress 清单或 Helm chart；`deploy/rbac/kubepilot-api.yaml` 是后端访问目标集群的身份/权限配置，不是 Kubepilot 应用部署清单。单元测试中的 Kubernetes 交互通过 Mock；`tests/test_scheduling_kind_integration.py` 另提供受限身份下真实 kind 调度验证，使用本次专用资源前缀并清理。

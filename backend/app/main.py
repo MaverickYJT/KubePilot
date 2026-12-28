@@ -8,11 +8,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from kubernetes import config
 from kubernetes.client.exceptions import ApiException
 
-from app.api.v1 import audits, cluster, deployments, health, node_taints, nodes, pods
+from app.api.v1 import audits, cluster, deployments, health, monitoring, node_taints, nodes, pods
 from app.core.config import get_settings
 from app.core.logging_config import configure_logging
 from app.core.redis import create_redis
 from app.integrations.kubernetes.client import KubernetesClientUnavailable, KubernetesRequestError
+from app.integrations.prometheus import PrometheusClient, PrometheusUnavailable
 from app.schemas.common import ApiResponse, ErrorDetail
 
 configure_logging()
@@ -22,10 +23,13 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.redis = await create_redis()
+    settings = get_settings()
+    app.state.prometheus = PrometheusClient(settings.prometheus_base_url, settings.prometheus_connect_timeout, settings.prometheus_read_timeout)
     logger.info("Application started")
     try:
         yield
     finally:
+        await app.state.prometheus.close()
         await app.state.redis.aclose()
         logger.info("Application stopped")
 
@@ -47,6 +51,7 @@ api_router.include_router(node_taints.router)
 api_router.include_router(pods.router)
 api_router.include_router(deployments.router)
 api_router.include_router(audits.router)
+api_router.include_router(monitoring.router)
 app.include_router(api_router, prefix=get_settings().api_v1_prefix)
 
 
@@ -61,6 +66,12 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     error = ErrorDetail(code="validation_error", message="Invalid request parameters")
     return JSONResponse(status_code=422, content=ApiResponse(code=error.code, message=error.message, error=error).model_dump())
+
+
+@app.exception_handler(PrometheusUnavailable)
+async def prometheus_exception_handler(request: Request, exc: PrometheusUnavailable) -> JSONResponse:
+    error = ErrorDetail(code="prometheus_unavailable", message="Monitoring data source is unavailable")
+    return JSONResponse(status_code=503, content=ApiResponse(code=error.code, message=error.message, error=error).model_dump())
 
 
 @app.exception_handler(ApiException)

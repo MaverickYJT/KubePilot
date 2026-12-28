@@ -182,6 +182,142 @@ python -m pytest -q -s tests/test_scheduling_kind_integration.py
 
 该用例使用 `kp-phase22-*` 名称创建四种 Deployment（Node Selector、Required Affinity、Preferred Affinity、Toleration），检查 Node Labels/Taints、Kubernetes 实际保存的 Pod Template、调度 PATCH 不覆盖原有约束、Pod 分配的 Node 和审计记录；完成后删除本次创建的 Deployment 并等待关联 Pod 清理。Preferred affinity 是软偏好，不断言必须落到偏好节点。若集群资源紧张或镜像不可拉取，Pod 调度检查可能失败；失败时报告真实原因，不能将 API 创建成功等同 Pod 已调度。该验证仅针对当前 kind 集群，不代表真实物理硬件或 GPU 行为。Phase 2.1 CRUD 集成用例可单独用 `KUBEPILOT_KIND_INTEGRATION=1` 执行。Phase 2.2 测试结果以实际运行输出为准。
 
+## Prometheus 监控基础设施
+
+Phase 3.0.1-B 的部署目标是当前 `kind-kubepilot` 三节点集群。需安装 Docker、kind、kubectl、Helm 3，并确认 context 指向 `kind-kubepilot`、三台 Node Ready、StorageClass `standard` 可用。部署固定 Chart `kube-prometheus-stack` `75.15.1`（OCI digest `sha256:7ef48bde0c3b7fce65a71d92d61f67620063c149498f8fb192cfec75492ec7b8`）、Prometheus `v3.5.0`、Operator/config-reloader `v0.83.0` 和 kube-state-metrics `2.16.0`。Chart values、静态 cAdvisor scrape job 和最小权限 RBAC 分别见 `deploy/monitoring/kube-prometheus-stack-values.yaml`、`deploy/monitoring/cadvisor-scrape.yaml`、`deploy/monitoring/rbac.yaml`。
+
+组件选择：保留 Operator 管理 Prometheus/ServiceMonitor CR、Prometheus 和 kube-state-metrics；Grafana、Alertmanager、Node Exporter、Windows exporter、默认规则及 CoreDNS/API Server/Controller Manager/Scheduler/kube-proxy/etcd 抓取全部关闭。本阶段需要的容器 CPU/Memory 来自 cAdvisor，集群对象状态来自 kube-state-metrics，不需要主机级 Node Exporter 或告警组件。默认 kubelet ServiceMonitor、Operator kubelet endpoint 发现均关闭，防止与 3 个显式 cAdvisor jobs 重复。
+
+### 部署步骤
+
+先确认集群和 CA 文件：
+
+```bash
+kubectl config current-context
+kubectl get nodes -o wide
+kubectl get storageclass standard
+```
+
+三个 CA 公有证书需由已验证的 Phase 3.0.1-A.1 环境安全交付到本机，不复制私钥或 Token；默认路径为 `/tmp/kubelet-control-plane-ca.crt`、`/tmp/kubelet-worker-ca.crt`、`/tmp/kubelet-worker2-ca.crt`。每份 CA 必须能验证对应 Node 当前 serving certificate；DNS SAN 必须匹配 node 名：
+
+```bash
+for spec in \
+  'kubepilot-control-plane /tmp/kubelet-control-plane-ca.crt' \
+  'kubepilot-worker /tmp/kubelet-worker-ca.crt' \
+  'kubepilot-worker2 /tmp/kubelet-worker2-ca.crt'; do
+  set -- $spec
+  docker cp "$1:/var/lib/kubelet/pki/kubelet.crt" "/tmp/$1-kubelet.crt"
+  openssl verify -CAfile "$2" "/tmp/$1-kubelet.crt"
+  openssl x509 -in "/tmp/$1-kubelet.crt" -noout -ext subjectAltName
+done
+```
+
+仅在验证完成后创建 monitoring namespace、Secret 和已审阅 RBAC：
+
+```bash
+kubectl create namespace monitoring
+kubectl -n monitoring create secret generic kubelet-cadvisor-tls \\
+  --from-file=control-plane-ca.crt=/tmp/kubelet-control-plane-ca.crt \\
+  --from-file=worker-ca.crt=/tmp/kubelet-worker-ca.crt \\
+  --from-file=worker2-ca.crt=/tmp/kubelet-worker2-ca.crt
+kubectl -n monitoring create secret generic kubelet-cadvisor-scrape \\
+  --from-file=additional-scrape-configs.yaml=deploy/monitoring/cadvisor-scrape.yaml
+kubectl apply -f deploy/monitoring/rbac.yaml
+```
+
+RBAC 中 Prometheus ServiceAccount 只获准 `get nodes/metrics`，用于 kubelet webhook authorization；该身份因此能读取所有 Node 的 kubelet metrics。kube-state-metrics 只读 Nodes、Pods、Deployments 的 list/watch。Prometheus 服务发现权限限定于 `monitoring` Namespace；Operator 集群级访问仅用于读取 Namespaces、Nodes 和 StorageClasses，其余管理操作限制于 `monitoring` Namespace。不要给组件管理员 kubeconfig，也不要把临时 Token 或证书内容写入 values、yaml 或 Git。
+
+本集群容器网络不能访问 `registry.k8s.io` 使用的 Google Artifact Registry 后端，所以在 kind 部署前将已固定版本的公开镜像预加载到当前 kind 节点；若镜像已可由节点拉取，可跳过：
+
+```bash
+docker pull quay.io/prometheus-operator/prometheus-operator:v0.83.0
+docker pull quay.io/prometheus/prometheus:v3.5.0
+docker pull quay.io/prometheus-operator/prometheus-config-reloader:v0.83.0
+docker pull docker.io/bitnamilegacy/kube-state-metrics:2.16.0
+kind load docker-image \\
+  quay.io/prometheus-operator/prometheus-operator:v0.83.0 \\
+  quay.io/prometheus/prometheus:v3.5.0 \\
+  quay.io/prometheus-operator/prometheus-config-reloader:v0.83.0 \\
+  docker.io/bitnamilegacy/kube-state-metrics:2.16.0 \\
+  --name kubepilot
+```
+
+该 kube-state-metrics 镜像是 Bitnami legacy 镜像，版本为 2.16.0；其镜像已下架维护，因此后续应规划迁移到可访问且受支持的上游镜像仓库。当前 kind 集群不能从 `registry.k8s.io` 拉取时，不要在 values 中把版本随意改成 `latest`。
+
+用固定 Chart 版本安装或更新：
+
+```bash
+helm upgrade --install kube-prometheus-stack \\
+  oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack \\
+  --version 75.15.1 \\
+  --namespace monitoring \\
+  -f deploy/monitoring/kube-prometheus-stack-values.yaml \\
+  --wait --timeout 10m
+```
+
+验证发布与持久卷：
+
+```bash
+helm list -n monitoring
+kubectl get pods,svc,pvc -n monitoring -o wide
+kubectl get prometheus,servicemonitors -n monitoring
+kubectl auth can-i get nodes --subresource=metrics \\
+  --as=system:serviceaccount:monitoring:prometheus \\
+  --as-group=system:serviceaccounts \\
+  --as-group=system:serviceaccounts:monitoring \\
+  --as-group=system:authenticated
+```
+
+Prometheus service 应为 `ClusterIP`（不创建 NodePort），唯一 PVC 应为 `Bound`，当前 StorageClass `standard` 使用 local-path，容量 10 GiB。Prometheus 数据保留 7 天；本地路径 PVC 可跨 Pod 重启保留，但 kind/local-path 不是备份或高可用方案。避免删除 PVC；helm uninstall / 删除 namespace 会有数据丢失风险。需验证重启持久化时，只删除 Prometheus Pod，不删除 PVC：
+
+```bash
+kubectl delete pod -n monitoring prometheus-kube-prometheus-stack-prometheus-0
+kubectl wait --for=condition=Ready pod/prometheus-kube-prometheus-stack-prometheus-0 \\
+  -n monitoring --timeout=180s
+```
+
+通过本地端口转发执行查询（不要对外暴露 NodePort）：
+
+```bash
+kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 19090:9090
+curl -fsS 'http://127.0.0.1:19090/api/v1/targets'
+```
+
+常用 PromQL（实际 labels 包含 cAdvisor 的 `node`、`namespace`、`pod`、`container`，以及 kube-state-metrics 的 `node`、`resource`、`unit`、`namespace`、`deployment`、`phase`）：
+
+```promql
+rate(container_cpu_usage_seconds_total{container!="",image!=""}[5m])
+container_memory_working_set_bytes{container!="",image!=""}
+kube_node_status_capacity
+kube_node_status_allocatable
+kube_node_status_condition
+kube_pod_status_phase
+kube_deployment_spec_replicas
+kube_deployment_status_replicas_available
+kube_pod_container_status_restarts_total
+count by (node) (container_cpu_usage_seconds_total{container!="",image!=""})
+```
+
+### 故障排查
+
+- **kubelet target DOWN / x509 错误**：核实该 target `node`、静态 Node IP、`server_name` 和专属 CA 成对匹配；重新用 `docker cp` 导出当前 `kubelet.crt` 并运行 `openssl verify`/检查 DNS SAN。CA 只从已验证证书签发链获取，不关闭 TLS 校验，不修改 kubelet 配置。
+- **kubelet 403**：检查 `kubepilot-monitoring-prometheus-kubelet` ClusterRoleBinding 是否指向 `monitoring/prometheus`，以及 `nodes/metrics get`；不要使用管理员 kubeconfig绕过 RBAC。
+- **kube-state-metrics target DOWN 或指标缺失**：检查 Service/Endpoint、ServiceMonitor 的 `release=kube-prometheus-stack` label 与 Namespace selector，并逐项确认专用身份权限：
+
+  ```bash
+  kubectl auth can-i list nodes --as=system:serviceaccount:monitoring:kube-state-metrics --as-group=system:serviceaccounts --as-group=system:serviceaccounts:monitoring --as-group=system:authenticated
+  kubectl auth can-i watch pods --as=system:serviceaccount:monitoring:kube-state-metrics --as-group=system:serviceaccounts --as-group=system:serviceaccounts:monitoring --as-group=system:authenticated
+  kubectl auth can-i list deployments.apps --as=system:serviceaccount:monitoring:kube-state-metrics --as-group=system:serviceaccounts --as-group=system:serviceaccounts:monitoring --as-group=system:authenticated
+  ```
+
+  当前 collector 只启用 nodes/pods/deployments。
+- **ImagePullBackOff**：检查节点 registry 网络；kind 离线/网络受限情况下，先从可访问 registry 拉取固定镜像，再 `kind load docker-image ... --name kubepilot`。禁止切换 `latest`。
+- **PVC Pending**：检查 `kubectl get storageclass standard`、local-path-provisioner Pod 和 PVC events；kind 当前 StorageClass 使用 WaitForFirstConsumer，需有可调度 Prometheus Pod。
+- **目标重复**：确认 values 仍设置 `kubelet.enabled: false`、Operator `kubeletService.enabled: false` 和 `kubeletEndpointsEnabled: false`；Prometheus targets 中每节点仅出现一个 `kubelet-cadvisor*` job。
+- **版本/配置核查**：运行 `helm get values kube-prometheus-stack -n monitoring`、`kubectl get prometheus -n monitoring -o yaml` 和 `kubectl logs -n monitoring deploy/kube-prometheus-stack-operator`。
+
+目标 IP 和 CA 证书绑定当前 kind 集群节点；kind 集群重建、Node IP 变化或证书轮换后，应重新核实 SAN/CA/IP 并更新 Secret 与 scrape Secret，然后通过 Helm upgrade 更新，不得复用旧证书材料。
+
 ## kind 集群创建、验证、删除
 
 前置安装并启动 Docker，以及 kind、kubectl。脚本名称分别为 `scripts/kind-create.sh` 与 `scripts/kind-delete.sh`，依赖从**仓库根目录**运行。配置给 control-plane 和两个 worker 添加了用于调度演示的自定义用途标签：`kubepilot.io/workload=system|general|batch`；Kubernetes 自身管理的节点角色标签不在 kind 节点启动参数中注入：
