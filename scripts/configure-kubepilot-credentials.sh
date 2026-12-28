@@ -18,28 +18,19 @@ case "$OUTPUT_KUBECONFIG" in
   "$ROOT_DIR"/*) printf 'Refusing to write kubeconfig inside the repository.\n' >&2; exit 1 ;;
 esac
 chmod 700 "$(dirname "$OUTPUT_KUBECONFIG")"
-KUBEPILOT_SERVER="$server" KUBEPILOT_CA_DATA="$ca_data" KUBEPILOT_TOKEN="$token" KUBEPILOT_OUTPUT="$OUTPUT_KUBECONFIG" python3 - <<'PY'
-import json
-import os
-from pathlib import Path
-
-config = {
-    "apiVersion": "v1",
-    "kind": "Config",
-    "clusters": [{"name": "kubepilot", "cluster": {
-        "server": os.environ["KUBEPILOT_SERVER"],
-        "certificate-authority-data": os.environ["KUBEPILOT_CA_DATA"],
-    }}],
-    "users": [{"name": "kubepilot-api", "user": {"token": os.environ["KUBEPILOT_TOKEN"]}}],
-    "contexts": [{"name": "kubepilot-api", "context": {
-        "cluster": "kubepilot", "user": "kubepilot-api",
-    }}],
-    "current-context": "kubepilot-api",
-}
-path = Path(os.environ["KUBEPILOT_OUTPUT"])
-path.write_text(json.dumps(config, indent=2) + "\n")
-path.chmod(0o600)
-PY
+tmp_dir="$(mktemp -d)"
+trap 'rm -f "$tmp_dir/ca.crt" && rmdir "$tmp_dir"' EXIT
+printf '%s' "$ca_data" | base64 -d > "$tmp_dir/ca.crt"
+rm -f "$OUTPUT_KUBECONFIG"
+kubectl --kubeconfig "$OUTPUT_KUBECONFIG" config set-cluster kubepilot \
+  --server="$server" --certificate-authority="$tmp_dir/ca.crt" --embed-certs=true >/dev/null
+kubectl --kubeconfig "$OUTPUT_KUBECONFIG" config set-credentials kubepilot-api --token="$token" >/dev/null
+kubectl --kubeconfig "$OUTPUT_KUBECONFIG" config set-context kubepilot-api --cluster=kubepilot --user=kubepilot-api >/dev/null
+kubectl --kubeconfig "$OUTPUT_KUBECONFIG" config use-context kubepilot-api >/dev/null
+chmod 600 "$OUTPUT_KUBECONFIG"
+rm -f "$tmp_dir/ca.crt"
+rmdir "$tmp_dir"
+trap - EXIT
 unset token
 
 can_i() {

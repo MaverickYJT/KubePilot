@@ -17,3 +17,6 @@ frontend/dist/
 *.kubeconfig
 kubepilot-api.conf
 /deploy/monitoring/*-secret.yaml
+target/
+*.class
+/collector/collector
