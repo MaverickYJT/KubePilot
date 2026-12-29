@@ -239,7 +239,7 @@ class MonitoringServiceTest {
         assertEquals("idle", idle.get("container_name"));
         assertNull(castMap(idle.get("cpu_usage")).get("value"));
 
-        // Python 第 176-180 行行为：外层 cpu/memory sample_time 共享同一个 max(sample_times)
+        // 外层 cpu/memory sample_time 共享同一个 max(sample_times)
         assertEquals(0.3, (Double) castMap(data.get("cpu_usage")).get("value"), 1e-9);
         assertEquals(utc(1700000100), castMap(data.get("cpu_usage")).get("sample_time"));
         assertEquals(utc(1700000100), castMap(data.get("memory_usage")).get("sample_time"));
@@ -481,7 +481,7 @@ class MonitoringServiceTest {
     }
 
     @Test
-    void selectorAndLabelEscapingMatchesPythonJsonDumps() {
+    void selectorAndLabelEscapingMatchesJsonStringEscaping() {
         assertEquals("namespace=\"team\\\"\\\\prod\",pod=\"web-1\"",
                 MonitoringService.selector("namespace", "team\"\\prod", "pod", "web-1"));
         String expr = MonitoringService.cpuExpr(MonitoringService.selector("node", "node\"\n"));

@@ -418,7 +418,7 @@ public class WorkloadTrackingService {
                     BigDecimal amount = QuantityParser.parse(raw, name);
                     totals.put(name, totals.getOrDefault(name, BigDecimal.ZERO).add(amount));
                 } catch (IllegalArgumentException ignored) {
-                    // Skip invalid quantities like the Python implementation.
+                    // Skip invalid quantities.
                 }
             }
         }

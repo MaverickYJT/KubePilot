@@ -21,7 +21,6 @@ Go 采集服务 (collector/, :8001)
 - **Go 采集服务（`collector/`）**：只负责连接 Kubernetes、采集/转换集群数据、执行 K8s 写操作（`resource_version` 乐观锁与 Strategic Merge Patch 构造）。监听地址由 `COLLECTOR_HOST`/`COLLECTOR_PORT` 控制（默认 `0.0.0.0:8001`），供内部调用，不对浏览器暴露。
 - **Java 业务服务（`server/`）**：Spring Boot 3（JDK 21+），对外提供全部 `/api/v1` 接口，负责业务规则、参数校验、`WORKLOAD_NAMESPACE` 写限制、PostgreSQL 审计与幂等、Redis/DB 就绪检查、Prometheus 查询聚合和 Deployment 调度诊断。监听地址由 `APP_HOST`/`APP_PORT` 控制（默认 `0.0.0.0:8000`）。
 - **前端（`frontend/`）**：Vue 3 + Vite，不直接依赖后端语言；Vite dev server 监听 `0.0.0.0:5173` 并将 `/api` 代理到 `http://localhost:8000`，因此支持通过 `http://<宿主机IP>:5173` 远程访问。
-- **遗留 Python 代码（`backend/`、`tests/`）**：旧版 FastAPI 实现与 Alembic 迁移保留作行为参考与审计表结构参考，不再作为主服务启动；`scripts/configure-kubepilot-credentials.sh` 已去除 Python 依赖（纯 `kubectl` 生成 kubeconfig）。
 
 ## 目录结构
 
@@ -43,7 +42,6 @@ server/                        # Java Spring Boot 服务（Maven，groupId com.k
   src/main/resources/          # application.yml
 deploy/                        # PostgreSQL/Redis Compose、RBAC、Prometheus 配置
 scripts/                       # kind 集群与受限 kubeconfig 脚本
-backend/, tests/               # 旧 Python FastAPI 代码、Alembic 迁移与旧测试（保留参考）
 ```
 
 ## 对外 API（Java `/api/v1`）
@@ -78,7 +76,12 @@ cp .env.example .env
 docker compose --env-file .env -f deploy/docker-compose.yml up -d
 ```
 
-审计表 `operation_audits` 与原 Alembic 迁移结构一致（`request_id` 唯一、`request_data`/`result_data` 为 `jsonb`）；新环境可从 `backend/migrations` 的迁移脚本建表，确保库中已有该表。
+审计表 `operation_audits` 结构见 `server/src/main/resources/schema.sql`（`request_id` 唯一、`request_data`/`result_data` 为 `jsonb`）。`application.yml` 默认不自动建表（`spring.sql.init.mode: never`），新环境首次启动 Java 服务前需手动执行该脚本，例如：
+
+```bash
+docker compose --env-file .env -f deploy/docker-compose.yml exec -T postgres \
+  psql -U kubepilot -d kubepilot < server/src/main/resources/schema.sql
+```
 
 2.（宿主机开发可选）配置 Kubernetes 凭据与 Prometheus 转发：
 - 凭据：Go 采集服务读取 `KUBECONFIG` 与 `K8S_CONTEXT`（留空则使用默认 kubeconfig/context，如 `~/.kube/config` 的 `kind-kubepilot`）。也可按下一节生成受限 kubeconfig。
@@ -183,8 +186,6 @@ cd server
 mvn test
 mvn package
 ```
-
-- 遗留 Python 测试（对应旧 `backend/` 代码，非新架构回归项）：在 Python 虚拟环境中执行 `python -m pytest`。
 
 ## 限制与非目标
 

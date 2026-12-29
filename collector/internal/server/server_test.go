@@ -292,7 +292,7 @@ func TestListNodesRolesAndReady(t *testing.T) {
 		t.Fatalf("expected 2 nodes, got %d", len(items))
 	}
 	n0 := items[0]
-	// First Ready condition is False -> Python next() -> NotReady
+	// First Ready condition is False -> NotReady
 	if n0["status"] != "NotReady" {
 		t.Fatalf("node-a status = %v, want NotReady (first Ready condition False)", n0["status"])
 	}

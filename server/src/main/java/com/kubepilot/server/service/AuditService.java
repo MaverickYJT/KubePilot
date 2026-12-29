@@ -300,7 +300,7 @@ public class AuditService {
         }
     }
 
-    // 严格对应 Python json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)。
+    // 规范 JSON 序列化：键按字典序、无多余空白、非 ASCII 字符转义，用于请求指纹。
     private void writeCanonical(Object value, StringBuilder out) {
         if (value == null) {
             out.append("null");

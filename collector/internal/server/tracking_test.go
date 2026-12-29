@@ -201,7 +201,7 @@ func TestTrackingSnapshot(t *testing.T) {
 			Source: corev1.EventSource{Component: "kubelet"},
 			Series: &corev1.EventSeries{Count: 7, LastObservedTime: t2},
 		},
-		// Same fieldSelector returns everything in fake tracker; Python filters involvedObject.uid client-side too.
+		// Same fieldSelector returns everything in fake tracker; involvedObject.uid is still filtered client-side.
 		&corev1.Event{
 			ObjectMeta:     metav1.ObjectMeta{Name: "ev-other", Namespace: ns, UID: types.UID("ev-other-uid")},
 			InvolvedObject: corev1.ObjectReference{UID: types.UID("other-pod-uid")},

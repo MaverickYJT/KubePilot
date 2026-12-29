@@ -52,7 +52,7 @@ class AuditServiceTest {
     }
 
     @Test
-    void fingerprintMatchesPythonCanonicalAlgorithm() {
+    void fingerprintMatchesCanonicalAlgorithm() {
         Map<String, Object> requestData = new LinkedHashMap<>();
         requestData.put("image", "示例:1.0");
         requestData.put("replicas", 1);
