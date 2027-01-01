@@ -54,8 +54,16 @@ public class CollectorClient {
         return exchange("PATCH", path, Map.of(), body);
     }
 
+    public JsonNode put(String path, Object body) {
+        return exchange("PUT", path, Map.of(), body);
+    }
+
     public JsonNode delete(String path) {
         return exchange("DELETE", path, Map.of(), null);
+    }
+
+    public JsonNode delete(String path, Object body) {
+        return exchange("DELETE", path, Map.of(), body);
     }
 
     private JsonNode exchange(String method, String path, Map<String, String> query, Object body) {

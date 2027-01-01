@@ -21,10 +21,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kubepilot.server.config.AppProperties;
 import com.kubepilot.server.error.PrometheusUnavailableException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 @Component
 public class PrometheusClient {
+    private static final Logger log = LoggerFactory.getLogger(PrometheusClient.class);
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
     private final String baseUrl;
@@ -95,7 +98,20 @@ public class PrometheusClient {
         return toList(result);
     }
 
+    public JsonNode getData(String path, Map<String, String> params) {
+        return executeData(path, params);
+    }
+
     private JsonNode execute(String path, Map<String, String> params) {
+        JsonNode data = executeData(path, params);
+        JsonNode result = data.get("result");
+        if (result == null || !result.isArray()) {
+            throw new PrometheusUnavailableException();
+        }
+        return result;
+    }
+
+    private JsonNode executeData(String path, Map<String, String> params) {
         String fullUrl = baseUrl + path + "?" + encodeQuery(params);
         HttpRequest request = HttpRequest.newBuilder(URI.create(fullUrl))
                 .timeout(readTimeout)
@@ -114,6 +130,7 @@ public class PrometheusClient {
 
         int status = response.statusCode();
         if (status < 200 || status >= 300) {
+            log.warn("prometheus request failed, url={}, status={}, body={}", baseUrl + path, status, abbreviate(response.body()));
             throw new PrometheusUnavailableException();
         }
         JsonNode payload;
@@ -133,11 +150,7 @@ public class PrometheusClient {
         if (data == null || !data.isObject()) {
             throw new PrometheusUnavailableException();
         }
-        JsonNode result = data.get("result");
-        if (result == null || !result.isArray()) {
-            throw new PrometheusUnavailableException();
-        }
-        return result;
+        return data;
     }
 
     private void validateItem(JsonNode item) {
@@ -177,5 +190,12 @@ public class PrometheusClient {
 
     private static String encode(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String abbreviate(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text.length() <= 300 ? text : text.substring(0, 300);
     }
 }

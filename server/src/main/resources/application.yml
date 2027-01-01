@@ -10,6 +10,24 @@ spring:
   sql:
     init:
       mode: never
+  task:
+    scheduling:
+      pool:
+        size: ${SCHEDULER_POOL_SIZE:8}
+      thread-name-prefix: kubepilot-scheduler-
+
+kubepilot:
+  observability:
+    monitoring-namespace: ${MONITORING_NAMESPACE:monitoring}
+    cluster-id: ${CLUSTER_ID:}
+    alertmanager-url: ${ALERTMANAGER_URL:}
+    default-webhook-url: ${EVENT_ALERT_WEBHOOK_URL:}
+    external-cmdb-url: ${EXTERNAL_CMDB_URL:}
+    schema-init-enabled: ${OBSERVABILITY_SCHEMA_INIT_ENABLED:true}
+    reconcile-enabled: ${OBSERVABILITY_RECONCILE_ENABLED:true}
+    event-sync-enabled: ${OBSERVABILITY_EVENT_SYNC_ENABLED:true}
+    discovery-auto-scan-enabled: ${OBSERVABILITY_DISCOVERY_AUTO_SCAN_ENABLED:true}
+    retention-days: ${EVENT_RETENTION_DAYS:365}
 
 server:
   address: ${APP_HOST:0.0.0.0}

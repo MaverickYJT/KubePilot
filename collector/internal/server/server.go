@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -56,6 +57,11 @@ func (s *Server) handleInternal(w http.ResponseWriter, r *http.Request) {
 	if rest == "/healthz" {
 		s.handleHealth(w, r)
 		return
+	}
+	if strings.HasPrefix(rest, "/observability") {
+		if s.handleObservabilityRoute(w, r, rest) {
+			return
+		}
 	}
 	trimmed := strings.Trim(rest, "/")
 	if trimmed == "" {
@@ -177,6 +183,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 }
 
 func writeServiceError(w http.ResponseWriter, err error) {
+	log.Printf("kubernetes service error: %v", err)
 	var apiErr *k8s.APIError
 	if errors.As(err, &apiErr) {
 		code := apiErr.Code

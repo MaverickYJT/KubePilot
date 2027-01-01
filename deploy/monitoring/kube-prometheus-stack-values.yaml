@@ -71,13 +71,9 @@ prometheus:
     evaluationInterval: 30s
     serviceMonitorSelectorNilUsesHelmValues: false
     serviceMonitorSelector: {}
-    serviceMonitorNamespaceSelector:
-      matchLabels:
-        kubernetes.io/metadata.name: monitoring
+    serviceMonitorNamespaceSelector: {}
     podMonitorSelector: {}
-    podMonitorNamespaceSelector:
-      matchLabels:
-        kubernetes.io/metadata.name: monitoring
+    podMonitorNamespaceSelector: {}
     ruleSelector: {}
     ruleNamespaceSelector:
       matchLabels:

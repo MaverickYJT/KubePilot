@@ -336,12 +336,17 @@ public class MonitoringService {
         return selector(labels);
     }
 
+    private static String withBaseMatchers(String matcher) {
+        String base = "container!=\"\",container!=\"POD\",image!=\"\"";
+        return matcher == null || matcher.isBlank() ? base : matcher + "," + base;
+    }
+
     static String cpuExpr(String matcher) {
-        return "sum by (node) (rate(container_cpu_usage_seconds_total{" + matcher + ",container!=\"\",container!=\"POD\",image!=\"\"}[5m]))";
+        return "sum by (node) (rate(container_cpu_usage_seconds_total{" + withBaseMatchers(matcher) + "}[5m]))";
     }
 
     static String memoryExpr(String matcher) {
-        return "sum by (node) (container_memory_working_set_bytes{" + matcher + ",container!=\"\",container!=\"POD\",image!=\"\"})";
+        return "sum by (node) (container_memory_working_set_bytes{" + withBaseMatchers(matcher) + "})";
     }
 
     static String podCpuExpr(String matcher) {

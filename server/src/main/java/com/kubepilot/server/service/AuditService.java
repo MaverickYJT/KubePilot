@@ -30,7 +30,8 @@ import org.springframework.stereotype.Service;
 public class AuditService {
     public static final String RESOURCE_TYPE = "deployment";
     private static final List<String> SENSITIVE_MARKERS = List.of(
-            "token", "password", "secret", "certificate", "private_key", "kubeconfig");
+            "token", "password", "secret", "certificate", "private_key", "kubeconfig",
+            "api_key", "apikey", "access_key", "credential", "authorization");
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
@@ -407,6 +408,55 @@ public class AuditService {
         }
         postgres = detected;
         return detected;
+    }
+
+    public void recordAction(String action, String resourceType, String resourceName, String namespace,
+                             Object requestData, String status, Object resultData,
+                             String errorType, String errorMessage, String operator) {
+        String safeAction = truncate(action, 32);
+        String safeResourceType = truncate(resourceType == null ? "resource" : resourceType, 64);
+        String safeResourceName = truncate(resourceName == null ? "-" : resourceName, 253);
+        String safeNamespace = truncate(namespace == null || namespace.isBlank() ? "-" : namespace, 63);
+        String safeStatus = truncate(status, 16);
+        String operatorValue = truncate(operator == null || operator.isBlank() ? "local-dev" : operator, 255);
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        String requestJson = toJson(sanitize(requestData == null ? Map.of() : requestData));
+        String resultJson = resultData == null ? null : toJson(sanitize(resultData));
+        String safeErrorMessage = errorMessage == null ? null : truncate(errorMessage, 512);
+        String requestId = java.util.UUID.randomUUID().toString();
+        String placeholder = jsonPlaceholder();
+        jdbcTemplate.update(connection -> {
+            String sql = "INSERT INTO operation_audits (action, resource_type, resource_name, namespace, operator, "
+                    + "status, request_data, result_data, error_type, error_message, request_id, created_at, updated_at, finished_at) "
+                    + "VALUES (?,?,?,?,?,?," + placeholder + "," + placeholder + ",?,?,?,?,?,?)";
+            PreparedStatement ps = connection.prepareStatement(sql);
+            ps.setString(1, safeAction);
+            ps.setString(2, safeResourceType);
+            ps.setString(3, safeResourceName);
+            ps.setString(4, safeNamespace);
+            ps.setString(5, operatorValue);
+            ps.setString(6, safeStatus);
+            ps.setString(7, requestJson);
+            if (resultJson == null) {
+                ps.setNull(8, Types.VARCHAR);
+            } else {
+                ps.setString(8, resultJson);
+            }
+            ps.setString(9, errorType == null ? null : truncate(errorType, 128));
+            ps.setString(10, safeErrorMessage);
+            ps.setString(11, requestId);
+            ps.setObject(12, now);
+            ps.setObject(13, now);
+            ps.setObject(14, now);
+            return ps;
+        });
+    }
+
+    private static String truncate(String value, int max) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= max ? value : value.substring(0, max);
     }
 
     public void checkDatabase() {

@@ -3,11 +3,13 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -15,14 +17,68 @@ import (
 	"kubepilot/collector/internal/config"
 )
 
+type PodExecFunc func(ctx context.Context, namespace, pod, container string, command []string, stdout, stderr io.Writer) error
+
+type TCPProbeFunc func(ctx context.Context, address string) bool
+
 type Service struct {
 	Clientset      kubernetes.Interface
 	Discovery      discovery.DiscoveryInterface
 	CurrentContext string
+
+	RESTConfig        *rest.Config
+	DynamicClient     dynamic.Interface
+	PodExecutor       PodExecFunc
+	TCPProbe          TCPProbeFunc
+	ExecGlobalLimit   int
+	ExecNodeLimit     int
+	EventRingCapacity int
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	execSemOnce   sync.Once
+	execGlobalSem chan struct{}
+
+	execNodeMu    sync.Mutex
+	execNodeCount map[string]int
+
+	eventMu    sync.Mutex
+	eventCache *eventCache
 }
 
 func NewService(clientset kubernetes.Interface, disc discovery.DiscoveryInterface, currentContext string) *Service {
-	return &Service{Clientset: clientset, Discovery: disc, CurrentContext: currentContext}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{
+		Clientset:      clientset,
+		Discovery:      disc,
+		CurrentContext: currentContext,
+		ctx:            ctx,
+		cancel:         cancel,
+		execNodeCount:  make(map[string]int),
+	}
+}
+
+func (s *Service) context() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.eventMu.Lock()
+	c := s.eventCache
+	s.eventMu.Unlock()
+	if c != nil {
+		c.setWatchConnected(false)
+	}
 }
 
 type Provider struct {
@@ -49,8 +105,12 @@ func (p *Provider) Get(_ context.Context) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	old := p.cached
 	p.cached = svc
 	p.lastSignature = sig
+	if old != nil {
+		old.Close()
+	}
 	return svc, nil
 }
 
@@ -98,7 +158,14 @@ func (p *Provider) build() (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("discovery init failed: %w", err)
 	}
-	return NewService(clientset, disc, contextName), nil
+	dynClient, err := dynamic.NewForConfig(restCfg)
+	if err != nil {
+		return nil, fmt.Errorf("dynamic client init failed: %w", err)
+	}
+	svc := NewService(clientset, disc, contextName)
+	svc.RESTConfig = rest.CopyConfig(restCfg)
+	svc.DynamicClient = dynClient
+	return svc, nil
 }
 
 func loadKubeconfig(path, contextName string) (*rest.Config, string, error) {
